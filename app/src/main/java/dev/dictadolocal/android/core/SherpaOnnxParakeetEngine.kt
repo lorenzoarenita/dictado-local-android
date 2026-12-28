@@ -1,0 +1,154 @@
+package dev.dictadolocal.android.core
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Motor local offline Sherpa-ONNX ejecutando NVIDIA Parakeet TDT 0.6B v3 int8 en ARM64.
+ * - Carga perezosa (solo cuando el usuario dicta en modo local).
+ * - Se descarga automáticamente de RAM tras 2 minutos de inactividad para no consumir
+ *   memoria en segundo plano.
+ */
+object SherpaOnnxParakeetEngine {
+    private const val SAMPLE_RATE = 16_000
+    private const val MAX_CHUNK_SAMPLES = 28 * SAMPLE_RATE
+    private const val IDLE_UNLOAD_MS = 600_000L // 10 min caliente; se libera antes si Android pide RAM
+
+    private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var recognizer: OfflineRecognizer? = null
+    private val unloadRunnable = Runnable { release() }
+
+    /**
+     * Pre-carga Parakeet en segundo plano mientras el usuario está hablando para que
+     * al pulsar ✓ la transcripción arranque sin espera de carga en frío.
+     */
+    fun warmup(context: Context) {
+        if (!ParakeetModelManager.isInstalled(context)) return
+        try {
+            synchronized(lock) {
+                mainHandler.removeCallbacks(unloadRunnable)
+                getOrCreateRecognizer(context)
+                mainHandler.postDelayed(unloadRunnable, IDLE_UNLOAD_MS)
+            }
+        } catch (_: Throwable) {
+            // Si falla el warmup, el error detallado se mostrará al transcribir.
+        }
+    }
+
+    fun transcribePcmFile(context: Context, pcmFile: File): TranscriptionResult {
+        if (!ParakeetModelManager.isInstalled(context)) {
+            throw ApiException("Descarga Parakeet v3 int8 en Ajustes", fatal = true)
+        }
+        val started = System.nanoTime()
+        val rawBytes = pcmFile.readBytes()
+        val numSamples = rawBytes.size / 2
+        if (numSamples == 0) {
+            return TranscriptionResult("", ParakeetModelManager.MODEL_ID, 0L)
+        }
+        val samples = FloatArray(numSamples)
+        val bb = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until numSamples) {
+            samples[i] = bb.short / 32768f
+        }
+
+        val text = try {
+            synchronized(lock) {
+                mainHandler.removeCallbacks(unloadRunnable)
+                val rec = getOrCreateRecognizer(context)
+                val pieces = ArrayList<String>()
+                var offset = 0
+                while (offset < samples.size) {
+                    val end = minOf(offset + MAX_CHUNK_SAMPLES, samples.size)
+                    val chunk = if (offset == 0 && end == samples.size) {
+                        samples
+                    } else {
+                        samples.copyOfRange(offset, end)
+                    }
+                    val stream = rec.createStream()
+                    try {
+                        stream.acceptWaveform(chunk, SAMPLE_RATE)
+                        rec.decode(stream)
+                        val part = rec.getResult(stream).text.trim()
+                        if (part.isNotEmpty()) pieces.add(part)
+                    } finally {
+                        stream.release()
+                    }
+                    offset = end
+                }
+                mainHandler.postDelayed(unloadRunnable, IDLE_UNLOAD_MS)
+                pieces.joinToString(" ").trim()
+            }
+        } catch (err: OutOfMemoryError) {
+            release()
+            throw ApiException("Modelo local: memoria insuficiente", fatal = true)
+        } catch (err: Throwable) {
+            release()
+            val raw = err.message.orEmpty()
+            val shortReason = when {
+                raw.contains("External data path", ignoreCase = true) || raw.contains("does not exist", ignoreCase = true) ->
+                    "Modelo local incompleto · vuelve a descargarlo"
+                raw.contains("UnsatisfiedLink", ignoreCase = true) ->
+                    "Modelo local: librería nativa no cargada"
+                raw.isNotBlank() ->
+                    "Modelo local: ${raw.lineSequence().first().take(48)}"
+                else ->
+                    "Fallo del modelo local (${err.javaClass.simpleName})"
+            }
+            throw ApiException(shortReason, fatal = true)
+        }
+
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        return TranscriptionResult(
+            text = text,
+            model = ParakeetModelManager.MODEL_ID,
+            elapsedMs = elapsedMs,
+        )
+    }
+
+    private fun getOrCreateRecognizer(context: Context): OfflineRecognizer {
+        recognizer?.let { return it }
+        val dir = ParakeetModelManager.modelDir(context)
+        val transducer = OfflineTransducerModelConfig(
+            encoder = File(dir, "encoder.int8.onnx").absolutePath,
+            decoder = File(dir, "decoder.int8.onnx").absolutePath,
+            joiner = File(dir, "joiner.int8.onnx").absolutePath,
+        )
+        val modelConfig = OfflineModelConfig(
+            transducer = transducer,
+            tokens = File(dir, "tokens.txt").absolutePath,
+            numThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
+            debug = false,
+            provider = "cpu",
+            modelType = "nemo_transducer",
+        )
+        val config = OfflineRecognizerConfig(
+            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+            modelConfig = modelConfig,
+            decodingMethod = "greedy_search",
+        )
+        return OfflineRecognizer(assetManager = null, config = config).also {
+            recognizer = it
+        }
+    }
+
+    fun release() {
+        synchronized(lock) {
+            mainHandler.removeCallbacks(unloadRunnable)
+            try {
+                recognizer?.release()
+            } catch (_: Exception) {
+            }
+            recognizer = null
+        }
+    }
+}

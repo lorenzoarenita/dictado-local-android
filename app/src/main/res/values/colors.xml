@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_base">#111318</color>
+    <color name="bg_surface">#1A1D24</color>
+    <color name="bg_surface_elevated">#232732</color>
+    <color name="border_subtle">#2E3442</color>
+    <color name="text_primary">#F1F3F8</color>
+    <color name="text_secondary">#A7AEBB</color>
+    <color name="ink_blue">#5B8DF5</color>
+    <color name="ink_blue_soft">#7EAAFF</color>
+    <color name="status_ok">#4ADE80</color>
+    <color name="status_amber">#F5B134</color>
+    <color name="status_error">#F47257</color>
+</resources>

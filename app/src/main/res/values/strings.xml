@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dictado local</string>
+    <string name="accessibility_description">Muestra la burbuja de dictado cuando enfocas un campo de texto e inserta el texto dictado. Se oculta automáticamente en contraseñas y nunca registra lo que escribes.</string>
+</resources>
