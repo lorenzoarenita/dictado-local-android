@@ -3,7 +3,10 @@ package dev.dictadolocal.android.ui
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ComponentName
 import android.content.Intent
+import android.service.quicksettings.TileService
+import android.widget.Switch
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -42,6 +45,7 @@ import dev.dictadolocal.android.core.UserDataStore
 import dev.dictadolocal.android.core.WritingStyle
 import dev.dictadolocal.android.service.DictationAccessibilityService
 import dev.dictadolocal.android.service.ParakeetDownloadService
+import dev.dictadolocal.android.service.QuickTileService
 import dev.dictadolocal.android.service.TextInserter
 import java.util.Locale
 
@@ -70,6 +74,7 @@ class MainActivity : Activity() {
     private var currentSection = Section.HOME
     private var selectedStyleCategory = AppCategory.PERSONAL
     private var parakeetStateListener: ((DownloadState) -> Unit)? = null
+    private var forceBubbleSwitch: Switch? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -185,6 +190,14 @@ class MainActivity : Activity() {
         if (!::historyStore.isInitialized) return
         updatePermissionBanner()
         if (currentSection == Section.HOME) reloadHistory()
+        if (currentSection == Section.SETTINGS) {
+            val latest = AppConfig.load(this)
+            forceBubbleSwitch?.let { sw ->
+                if (sw.isChecked != latest.forceShowBubble) {
+                    sw.isChecked = latest.forceShowBubble
+                }
+            }
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -254,6 +267,7 @@ class MainActivity : Activity() {
         }
 
         detachParakeetListener()
+        forceBubbleSwitch = null
         contentHost.removeAllViews()
         val view = when (section) {
             Section.HOME -> buildHomeView()
@@ -710,7 +724,7 @@ class MainActivity : Activity() {
     // --- 5. AJUSTES ---------------------------------------------------------
 
     private fun buildSettingsView(): View {
-        var cfg = AppConfig.load(this)
+        val cfg = AppConfig.load(this)
         val scroll = ScrollView(this)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -727,8 +741,7 @@ class MainActivity : Activity() {
         val themeValues = listOf(AppConfig.THEME_SYSTEM, AppConfig.THEME_LIGHT, AppConfig.THEME_DARK)
         val themeLabels = listOf("Sistema", "Claro", "Oscuro")
         lookCard.addView(buildSpinner(themeLabels, themeValues.indexOf(cfg.themeMode).coerceAtLeast(0)) { idx ->
-            cfg = cfg.copy(themeMode = themeValues[idx])
-            AppConfig.save(this, cfg, notifyService = true)
+            AppConfig.update(this, notifyService = true) { it.copy(themeMode = themeValues[idx]) }
             recreate()
         })
         lookCard.addView(UiKit.spacer(this, 10f))
@@ -737,8 +750,7 @@ class MainActivity : Activity() {
         val shapeValues = listOf(AppConfig.SHAPE_SQUARE, AppConfig.SHAPE_PILL)
         val shapeLabels = listOf("Cuadrado", "Píldora")
         lookCard.addView(buildSpinner(shapeLabels, shapeValues.indexOf(cfg.orbShape).coerceAtLeast(0)) { idx ->
-            cfg = cfg.copy(orbShape = shapeValues[idx])
-            AppConfig.save(this, cfg, notifyService = true)
+            AppConfig.update(this, notifyService = true) { it.copy(orbShape = shapeValues[idx]) }
         })
         lookCard.addView(UiKit.spacer(this, 10f))
 
@@ -749,8 +761,7 @@ class MainActivity : Activity() {
             "Botones (✕ / ✓)"
         )
         lookCard.addView(buildSpinner(ctrlLabels, ctrlValues.indexOf(cfg.recordControl).coerceAtLeast(0)) { idx ->
-            cfg = cfg.copy(recordControl = ctrlValues[idx])
-            AppConfig.save(this, cfg, notifyService = true)
+            AppConfig.update(this, notifyService = true) { it.copy(recordControl = ctrlValues[idx]) }
         })
         lookCard.addView(UiKit.spacer(this, 10f))
 
@@ -758,8 +769,7 @@ class MainActivity : Activity() {
         val posValues = listOf(AppConfig.POS_EDGE, AppConfig.POS_CENTER)
         val posLabels = listOf("Borde", "Centro")
         lookCard.addView(buildSpinner(posLabels, posValues.indexOf(cfg.recordPosition).coerceAtLeast(0)) { idx ->
-            cfg = cfg.copy(recordPosition = posValues[idx])
-            AppConfig.save(this, cfg, notifyService = true)
+            AppConfig.update(this, notifyService = true) { it.copy(recordPosition = posValues[idx]) }
         })
         lookCard.addView(UiKit.spacer(this, 10f))
 
@@ -768,9 +778,27 @@ class MainActivity : Activity() {
         val alphaLabels = listOf("40 %", "52 %", "78 %")
         val alphaIdx = alphaValues.indices.minByOrNull { kotlin.math.abs(alphaValues[it] - cfg.bubbleIdleAlpha) } ?: 1
         lookCard.addView(buildSpinner(alphaLabels, alphaIdx) { idx ->
-            cfg = cfg.copy(bubbleIdleAlpha = alphaValues[idx])
-            AppConfig.save(this, cfg, notifyService = true)
+            AppConfig.update(this, notifyService = true) { it.copy(bubbleIdleAlpha = alphaValues[idx]) }
         })
+        lookCard.addView(UiKit.spacer(this, 6f))
+
+        val forceRow = UiKit.switchRow(
+            this,
+            p,
+            "Mostrar burbuja siempre",
+            "Mantiene la burbuja visible aunque no haya teclado abierto",
+            cfg.forceShowBubble
+        ) { checked ->
+            AppConfig.update(this, notifyService = true) { it.copy(forceShowBubble = checked) }
+            try {
+                TileService.requestListeningState(this, ComponentName(this, QuickTileService::class.java))
+            } catch (_: Exception) {}
+        }
+        forceBubbleSwitch = (0 until forceRow.childCount)
+            .map { forceRow.getChildAt(it) }
+            .filterIsInstance<Switch>()
+            .firstOrNull()
+        lookCard.addView(forceRow)
         col.addView(lookCard)
 
         // Motor (Local Parakeet por defecto; Groq opcional)
@@ -809,8 +837,7 @@ class MainActivity : Activity() {
             addView(parakeetBadge)
             setOnClickListener {
                 if (!isLocal) {
-                    cfg = cfg.copy(backend = AppConfig.BACKEND_LOCAL)
-                    AppConfig.save(this@MainActivity, cfg, notifyService = true)
+                    AppConfig.update(this@MainActivity, notifyService = true) { it.copy(backend = AppConfig.BACKEND_LOCAL) }
                     updatePermissionBanner()
                     showSection(Section.SETTINGS)
                 }
@@ -934,8 +961,7 @@ class MainActivity : Activity() {
             if (!isLocal) addView(UiKit.badge(this@MainActivity, "Activo", p.accent, Color.WHITE))
             setOnClickListener {
                 if (isLocal) {
-                    cfg = cfg.copy(backend = AppConfig.BACKEND_API)
-                    AppConfig.save(this@MainActivity, cfg, notifyService = true)
+                    AppConfig.update(this@MainActivity, notifyService = true) { it.copy(backend = AppConfig.BACKEND_API) }
                     updatePermissionBanner()
                     showSection(Section.SETTINGS)
                 }
@@ -954,8 +980,7 @@ class MainActivity : Activity() {
             val profileValues = listOf(AppConfig.PROFILE_ACCURATE, AppConfig.PROFILE_FAST)
             val profileLabels = listOf("Precisión", "Velocidad")
             behaviorCard.addView(buildSpinner(profileLabels, profileValues.indexOf(cfg.speedProfile).coerceAtLeast(0)) { idx ->
-                cfg = cfg.copy(speedProfile = profileValues[idx])
-                AppConfig.save(this, cfg, notifyService = true)
+                AppConfig.update(this, notifyService = true) { it.copy(speedProfile = profileValues[idx]) }
             })
             behaviorCard.addView(UiKit.spacer(this, 10f))
 
@@ -963,8 +988,7 @@ class MainActivity : Activity() {
             val corrValues = listOf(AppConfig.CORRECTION_SMART, AppConfig.CORRECTION_STRICT, AppConfig.CORRECTION_OFF)
             val corrLabels = listOf("Inteligente", "Estricta", "Desactivada")
             behaviorCard.addView(buildSpinner(corrLabels, corrValues.indexOf(cfg.correctionMode).coerceAtLeast(0)) { idx ->
-                cfg = cfg.copy(correctionMode = corrValues[idx])
-                AppConfig.save(this, cfg, notifyService = true)
+                AppConfig.update(this, notifyService = true) { it.copy(correctionMode = corrValues[idx]) }
             })
             behaviorCard.addView(UiKit.spacer(this, 10f))
         }
@@ -974,8 +998,7 @@ class MainActivity : Activity() {
             val langValues = listOf("es", "auto", "en", "ca", "gl", "eu", "fr", "de", "pt", "it")
             val langLabels = listOf("Español", "Autodetectar", "Inglés", "Catalán", "Gallego", "Euskera", "Francés", "Alemán", "Portugués", "Italiano")
             behaviorCard.addView(buildSpinner(langLabels, langValues.indexOf(cfg.language).coerceAtLeast(0)) { idx ->
-                cfg = cfg.copy(language = langValues[idx])
-                AppConfig.save(this, cfg, notifyService = true)
+                AppConfig.update(this, notifyService = true) { it.copy(language = langValues[idx]) }
             })
         } else {
             behaviorCard.addView(
@@ -991,13 +1014,15 @@ class MainActivity : Activity() {
         behaviorCard.addView(UiKit.spacer(this, 6f))
 
         behaviorCard.addView(UiKit.switchRow(this, p, "Mantener pulsado para grabar", null, cfg.inputMode == AppConfig.MODE_HOLD) {
-            cfg = cfg.copy(inputMode = if (it) AppConfig.MODE_HOLD else AppConfig.MODE_TOGGLE); AppConfig.save(this, cfg, notifyService = true)
+            AppConfig.update(this, notifyService = true) { cur ->
+                cur.copy(inputMode = if (it) AppConfig.MODE_HOLD else AppConfig.MODE_TOGGLE)
+            }
         })
         behaviorCard.addView(UiKit.switchRow(this, p, "Inserción automática", null, cfg.autoInsert) {
-            cfg = cfg.copy(autoInsert = it); AppConfig.save(this, cfg, notifyService = true)
+            AppConfig.update(this, notifyService = true) { cur -> cur.copy(autoInsert = it) }
         })
         behaviorCard.addView(UiKit.switchRow(this, p, "Vibración háptica", null, cfg.hapticsEnabled) {
-            cfg = cfg.copy(hapticsEnabled = it); AppConfig.save(this, cfg, notifyService = true)
+            AppConfig.update(this, notifyService = true) { cur -> cur.copy(hapticsEnabled = it) }
         })
         col.addView(behaviorCard)
 
@@ -1023,8 +1048,8 @@ class MainActivity : Activity() {
 
             apiCard.addView(UiKit.primaryButton(this, p, "Guardar") {
                 SecureKeyStore.saveApiKey(this, keyInput.text.toString().trim())
-                cfg = cfg.copy(apiBaseUrl = urlInput.text.toString().trim().ifEmpty { AppConfig.GROQ_BASE_URL })
-                AppConfig.save(this, cfg, notifyService = true)
+                val nextUrl = urlInput.text.toString().trim().ifEmpty { AppConfig.GROQ_BASE_URL }
+                AppConfig.update(this, notifyService = true) { it.copy(apiBaseUrl = nextUrl) }
                 updatePermissionBanner()
                 Toast.makeText(this, "Guardado", Toast.LENGTH_SHORT).show()
             })
@@ -1039,10 +1064,11 @@ class MainActivity : Activity() {
         sysCard.addView(UiKit.label(this, p, "Retención", 12.5f, muted = true))
         val retValues = listOf(7, 30, 90, 0)
         val retLabels = listOf("7 días", "30 días", "90 días", "Siempre")
-        sysCard.addView(buildSpinner(retLabels, retValues.indexOf(cfg.retentionDays).coerceAtLeast(1)) { idx ->
-            cfg = cfg.copy(retentionDays = retValues[idx])
-            AppConfig.save(this, cfg, notifyService = true)
-            historyStore.prune(cfg.retentionDays)
+        val retIdx = retValues.indexOf(cfg.retentionDays).let { if (it >= 0) it else 1 }
+        sysCard.addView(buildSpinner(retLabels, retIdx) { idx ->
+            val days = retValues[idx]
+            AppConfig.update(this, notifyService = true) { it.copy(retentionDays = days) }
+            historyStore.prune(days)
         })
         sysCard.addView(UiKit.spacer(this, 10f))
 

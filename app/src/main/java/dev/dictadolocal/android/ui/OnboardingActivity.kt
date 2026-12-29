@@ -179,8 +179,11 @@ class OnboardingActivity : Activity() {
 
         container.addView(UiKit.spacer(this, 8f))
         container.addView(UiKit.primaryButton(this, p, "Continuar") {
-            AppConfig.save(this, AppConfig.load(this).copy(onboardingDone = true), notifyService = true)
-            startActivity(Intent(this, MainActivity::class.java))
+            AppConfig.update(this, notifyService = true) { it.copy(onboardingDone = true) }
+            val intent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            startActivity(intent)
             finish()
         })
 

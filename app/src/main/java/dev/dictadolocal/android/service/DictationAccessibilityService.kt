@@ -541,8 +541,9 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         val centerX = if (isLeftNow) params.x else (screenW - params.x)
         val newSide = if (centerX < screenW / 2) AppConfig.SIDE_LEFT else AppConfig.SIDE_RIGHT
         val newYFrac = (params.y.toFloat() / metrics.heightPixels.toFloat()).coerceIn(0.12f, 0.86f)
-        config = config.copy(bubbleSide = newSide, bubbleYFraction = newYFrac)
-        AppConfig.save(applicationContext, config, notifyService = false)
+        config = AppConfig.update(applicationContext, notifyService = false) {
+            it.copy(bubbleSide = newSide, bubbleYFraction = newYFrac)
+        }
         updateOverlayPosition()
     }
 

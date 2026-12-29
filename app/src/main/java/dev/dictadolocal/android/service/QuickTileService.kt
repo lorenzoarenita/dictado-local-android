@@ -18,11 +18,11 @@ class QuickTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val current = AppConfig.load(applicationContext)
-        val next = !current.forceShowBubble
-        AppConfig.save(applicationContext, current.copy(forceShowBubble = next), notifyService = false)
+        val updated = AppConfig.update(applicationContext, notifyService = false) {
+            it.copy(forceShowBubble = !it.forceShowBubble)
+        }
         sendBroadcast(Intent(AppConfig.ACTION_TOGGLE_FORCE_BUBBLE).setPackage(packageName))
-        syncTile(next)
+        syncTile(updated.forceShowBubble)
     }
 
     private fun syncTile(active: Boolean) {

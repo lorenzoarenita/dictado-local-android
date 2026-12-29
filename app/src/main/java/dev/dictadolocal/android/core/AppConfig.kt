@@ -76,8 +76,19 @@ data class AppConfig(
         const val EXTRA_ENTRY_ID = "entry_id"
 
         private const val FILE_NAME = "config.json"
+        private val ioLock = Any()
 
-        fun load(context: Context): AppConfig {
+        fun update(
+            context: Context,
+            notifyService: Boolean = true,
+            transform: (AppConfig) -> AppConfig,
+        ): AppConfig = synchronized(ioLock) {
+            val next = transform(load(context))
+            save(context, next, notifyService = notifyService)
+            next
+        }
+
+        fun load(context: Context): AppConfig = synchronized(ioLock) {
             val file = File(context.filesDir, FILE_NAME)
             if (!file.exists()) return AppConfig()
             return try {
@@ -116,7 +127,7 @@ data class AppConfig(
             }
         }
 
-        fun save(context: Context, config: AppConfig, notifyService: Boolean = true) {
+        fun save(context: Context, config: AppConfig, notifyService: Boolean = true) = synchronized(ioLock) {
             val json = JSONObject().apply {
                 put("backend", config.backend)
                 put("apiBaseUrl", config.apiBaseUrl.trimEnd('/').ifEmpty { GROQ_BASE_URL })
