@@ -46,9 +46,9 @@ class StreamingAudioRecorder(private val context: Context) {
         const val DEAD_MIC_SEC = 2.5
 
         private const val LEVELS_CAPACITY = 96
-        private const val VOICE_THRESHOLD = 0.012f
-        private const val LOOKBACK_FRAMES = 6       // ~192 ms a 512 samples/frame
-        private const val TRAILING_KEEP_FRAMES = 10 // ~320 ms de margen final
+        private const val VOICE_THRESHOLD = 0.006f
+        private const val LOOKBACK_FRAMES = 10      // ~320 ms a 512 samples/frame
+        private const val TRAILING_KEEP_SAMPLES = 5_120L // ~320 ms de margen final @ 16 kHz
     }
 
     private val running = AtomicBoolean(false)
@@ -98,15 +98,8 @@ class StreamingAudioRecorder(private val context: Context) {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(SAMPLE_RATE / 5)
 
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
-        )
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
+        val record = createAudioRecord(minBuf * 2)
+        if (record == null) {
             releaseAudioFocusAndBluetooth()
             running.set(false)
             throw IllegalStateException("No se pudo inicializar el micrófono")
@@ -158,6 +151,8 @@ class StreamingAudioRecorder(private val context: Context) {
         var trackIndex = -1
         var totalSamples = 0L
         var encodedSamples = 0L
+        var lastVoiceEncodedSamples = 0L
+        var speechStarted = false
         val startNs = System.nanoTime()
 
         try {
@@ -181,10 +176,10 @@ class StreamingAudioRecorder(private val context: Context) {
             val pcmShort = ShortArray(frameSamples)
             val pcmBytes = ByteArray(frameSamples * 2)
 
-            // Lookback para no cortar la primera sílaba al recortar silencio inicial
+            // Lookback para no cortar la primera sílaba al recortar silencio inicial.
+            // Una vez iniciada la voz, se conserva el audio continuo sin recortar pausas
+            // intermedias (evita cortes bruscos de consonantes y pérdida de contexto acústico).
             val lookback = ArrayDeque<ByteArray>(LOOKBACK_FRAMES + 1)
-            val trailingSilence = ArrayDeque<ByteArray>(TRAILING_KEEP_FRAMES + 1)
-            var speechStarted = false
 
             record.startRecording()
 
@@ -300,39 +295,25 @@ class StreamingAudioRecorder(private val context: Context) {
                             feedPcm(prev, prev.size)
                         }
                         feedPcm(pcmBytes, byteLen)
+                        lastVoiceEncodedSamples = encodedSamples
                     } else {
                         if (lookback.size >= LOOKBACK_FRAMES) lookback.removeFirst()
                         lookback.addLast(pcmBytes.copyOf(byteLen))
                     }
                 } else {
+                    feedPcm(pcmBytes, byteLen)
                     if (isVoice) {
-                        while (trailingSilence.isNotEmpty()) {
-                            val sil = trailingSilence.removeFirst()
-                            feedPcm(sil, sil.size)
-                        }
-                        feedPcm(pcmBytes, byteLen)
-                    } else {
-                        if (trailingSilence.size < TRAILING_KEEP_FRAMES) {
-                            trailingSilence.addLast(pcmBytes.copyOf(byteLen))
-                        }
+                        lastVoiceEncodedSamples = encodedSamples
                     }
                 }
             }
 
-            // Al terminar: si hubo voz, añadir un pequeño margen de silencio final (máx ~250 ms)
+            // Al terminar: si habló muy suave sin superar el umbral, enviar el lookback
             if (!cancelled.get() && !deadMicDetected) {
                 if (!speechStarted && lookback.isNotEmpty()) {
-                    // Habló muy suave: enviar el lookback para no entregar archivo vacío
                     while (lookback.isNotEmpty()) {
                         val prev = lookback.removeFirst()
                         feedPcm(prev, prev.size)
-                    }
-                } else {
-                    var keep = 6
-                    while (trailingSilence.isNotEmpty() && keep > 0) {
-                        val sil = trailingSilence.removeFirst()
-                        feedPcm(sil, sil.size)
-                        keep--
                     }
                 }
                 // Enviar EOS al encoder
@@ -352,6 +333,14 @@ class StreamingAudioRecorder(private val context: Context) {
             try { record.stop() } catch (_: Exception) {}
             try { record.release() } catch (_: Exception) {}
             try { pcmStream?.flush(); pcmStream?.close() } catch (_: Exception) {}
+            if (pcmOutFile != null && speechStarted && lastVoiceEncodedSamples > 0L && pcmOutFile.exists()) {
+                val keepBytes = (lastVoiceEncodedSamples + TRAILING_KEEP_SAMPLES) * 2L
+                if (keepBytes in 642L until pcmOutFile.length()) {
+                    try {
+                        java.io.RandomAccessFile(pcmOutFile, "rw").use { it.setLength(keepBytes) }
+                    } catch (_: Exception) {}
+                }
+            }
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
             try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
@@ -377,6 +366,34 @@ class StreamingAudioRecorder(private val context: Context) {
                 cancelled = isCancelled,
             )
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(bufferSize: Int): AudioRecord? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+        )
+        for (source in sources) {
+            val candidate = try {
+                AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+            } catch (_: Exception) {
+                null
+            }
+            if (candidate != null) {
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    return candidate
+                }
+                try { candidate.release() } catch (_: Exception) {}
+            }
+        }
+        return null
     }
 
     @Suppress("DEPRECATION")

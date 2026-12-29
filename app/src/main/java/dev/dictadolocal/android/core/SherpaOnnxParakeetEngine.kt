@@ -19,8 +19,11 @@ import java.nio.ByteOrder
  *   memoria en segundo plano.
  */
 object SherpaOnnxParakeetEngine {
-    private const val SAMPLE_RATE = 16_000
-    private const val MAX_CHUNK_SAMPLES = 28 * SAMPLE_RATE
+    internal const val SAMPLE_RATE = 16_000
+    internal const val MAX_CHUNK_SAMPLES = 28 * SAMPLE_RATE
+    internal const val MIN_CHUNK_SAMPLES = 20 * SAMPLE_RATE
+    internal const val MIN_TAIL_SAMPLES = 2 * SAMPLE_RATE
+    private const val SPLIT_WINDOW_SAMPLES = 512 // 32 ms @ 16 kHz
     private const val IDLE_UNLOAD_MS = 600_000L // 10 min caliente; se libera antes si Android pide RAM
 
     private val lock = Any()
@@ -68,7 +71,7 @@ object SherpaOnnxParakeetEngine {
                 val pieces = ArrayList<String>()
                 var offset = 0
                 while (offset < samples.size) {
-                    val end = minOf(offset + MAX_CHUNK_SAMPLES, samples.size)
+                    val end = findAudioChunkSplitIndex(samples, offset)
                     val chunk = if (offset == 0 && end == samples.size) {
                         samples
                     } else {
@@ -132,7 +135,7 @@ object SherpaOnnxParakeetEngine {
             modelType = "nemo_transducer",
         )
         val config = OfflineRecognizerConfig(
-            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 128),
             modelConfig = modelConfig,
             decodingMethod = "greedy_search",
         )
@@ -151,4 +154,44 @@ object SherpaOnnxParakeetEngine {
             recognizer = null
         }
     }
+}
+
+/**
+ * Calcula el punto de corte del siguiente bloque para audios largos (>28 s) buscando
+ * la ventana de 32 ms con menor energía entre [20 s, 28 s] para evitar cortar palabras
+ * por la mitad o dejar colas diminutas (<2 s) sin contexto suficiente de idioma.
+ */
+internal fun findAudioChunkSplitIndex(
+    samples: FloatArray,
+    offset: Int,
+    maxChunkSamples: Int = 28 * 16_000,
+    minChunkSamples: Int = 20 * 16_000,
+    minTailSamples: Int = 2 * 16_000,
+    windowSamples: Int = 512,
+): Int {
+    val remaining = samples.size - offset
+    if (remaining <= maxChunkSamples + minTailSamples) {
+        return samples.size
+    }
+    val searchStart = (offset + minChunkSamples).coerceAtMost(samples.size)
+    val searchEnd = (offset + maxChunkSamples).coerceAtMost(samples.size - minTailSamples)
+    if (searchEnd <= searchStart + windowSamples) {
+        return (offset + maxChunkSamples).coerceAtMost(samples.size)
+    }
+    var bestIdx = searchEnd
+    var bestEnergy = Double.POSITIVE_INFINITY
+    var pos = searchStart
+    while (pos + windowSamples <= searchEnd) {
+        var sumSq = 0.0
+        for (i in pos until pos + windowSamples) {
+            val s = samples[i].toDouble()
+            sumSq += s * s
+        }
+        if (sumSq < bestEnergy) {
+            bestEnergy = sumSq
+            bestIdx = pos + windowSamples / 2
+        }
+        pos += windowSamples
+    }
+    return bestIdx
 }

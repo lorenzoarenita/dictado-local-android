@@ -969,13 +969,25 @@ class MainActivity : Activity() {
             behaviorCard.addView(UiKit.spacer(this, 10f))
         }
 
-        behaviorCard.addView(UiKit.label(this, p, "Idioma", 12.5f, muted = true))
-        val langValues = listOf("es", "auto", "en", "ca", "gl", "eu", "fr", "de", "pt", "it")
-        val langLabels = listOf("Español", "Autodetectar", "Inglés", "Catalán", "Gallego", "Euskera", "Francés", "Alemán", "Portugués", "Italiano")
-        behaviorCard.addView(buildSpinner(langLabels, langValues.indexOf(cfg.language).coerceAtLeast(0)) { idx ->
-            cfg = cfg.copy(language = langValues[idx])
-            AppConfig.save(this, cfg, notifyService = true)
-        })
+        if (!isLocal) {
+            behaviorCard.addView(UiKit.label(this, p, "Idioma", 12.5f, muted = true))
+            val langValues = listOf("es", "auto", "en", "ca", "gl", "eu", "fr", "de", "pt", "it")
+            val langLabels = listOf("Español", "Autodetectar", "Inglés", "Catalán", "Gallego", "Euskera", "Francés", "Alemán", "Portugués", "Italiano")
+            behaviorCard.addView(buildSpinner(langLabels, langValues.indexOf(cfg.language).coerceAtLeast(0)) { idx ->
+                cfg = cfg.copy(language = langValues[idx])
+                AppConfig.save(this, cfg, notifyService = true)
+            })
+        } else {
+            behaviorCard.addView(
+                UiKit.label(
+                    this,
+                    p,
+                    "Idioma: autodetección (Parakeet v3 detecta 25 idiomas automáticamente; no permite fijar idioma)",
+                    12.5f,
+                    muted = true
+                )
+            )
+        }
         behaviorCard.addView(UiKit.spacer(this, 6f))
 
         behaviorCard.addView(UiKit.switchRow(this, p, "Mantener pulsado para grabar", null, cfg.inputMode == AppConfig.MODE_HOLD) {
