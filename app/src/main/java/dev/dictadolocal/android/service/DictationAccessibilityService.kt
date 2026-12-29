@@ -571,12 +571,11 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         recordingContextSnippet = readFocusedContextSnippet()
 
         // Pre-calentar en paralelo mientras el usuario habla:
-        // - En modo local: pre-carga Parakeet en RAM para eliminar espera de carga en frío.
-        // - En modo API (o corrección LLM): calienta socket TCP+TLS+HTTP/2.
+        // - En modo local: solo pre-carga Parakeet en RAM (cero tráfico de red).
+        // - En modo API: calienta socket TCP+TLS+HTTP/2.
         if (isLocal) {
             warmupPool.execute { SherpaOnnxParakeetEngine.warmup(applicationContext) }
-        }
-        if (!isLocal || (config.correctionEnabled && apiKey.isNotEmpty())) {
+        } else if (apiKey.isNotEmpty()) {
             val cfgSnapshot = config
             warmupPool.execute { OpenAiCompatibleClient.warmup(cfgSnapshot, apiKey) }
         }
@@ -827,8 +826,9 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
             val afterSnippets = UserDataStore.applySnippets(afterAliases, snippets)
             val snippetExpanded = afterSnippets != afterAliases
 
-            // 3) Corrección LLM con estilo por app en español (si no fue expansión exacta de snippet)
-            val corrected = if (!snippetExpanded && cfg.correctionEnabled && apiKey.isNotEmpty()) {
+            // 3) Corrección LLM con estilo por app en español (solo en modo API, nunca en modo local)
+            val allowRemoteCorrection = !isPcmLocal && cfg.backend != AppConfig.BACKEND_LOCAL
+            val corrected = if (allowRemoteCorrection && !snippetExpanded && cfg.correctionEnabled && apiKey.isNotEmpty()) {
                 OpenAiCompatibleClient.correctText(
                     rawText = afterSnippets,
                     config = cfg,
