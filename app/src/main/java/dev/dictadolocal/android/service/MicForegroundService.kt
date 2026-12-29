@@ -9,9 +9,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Servicio en primer plano efímero (solo activo mientras se graba o transcribe).
+ * Servicio en primer plano efímero (solo activo mientras el micrófono está capturando).
  * Requerido por Android 14+ para acceso al micrófono desde segundo plano.
  * En reposo se detiene completamente: cero notificación persistente.
  */
@@ -21,6 +23,7 @@ class MicForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            activeOrPending.set(false)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -34,16 +37,28 @@ class MicForegroundService : Service() {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            activeOrPending.set(true)
+        } catch (err: Exception) {
+            Log.w(TAG, "No se pudo promocionar MicForegroundService a primer plano", err)
+            activeOrPending.set(false)
+            stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        activeOrPending.set(false)
+        super.onDestroy()
     }
 
     private fun ensureChannel() {
@@ -63,25 +78,32 @@ class MicForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "MicForegroundService"
         private const val CHANNEL_ID = "dictado_active_mic"
         private const val NOTIFICATION_ID = 4102
         private const val ACTION_STOP = "dev.dictadolocal.android.MIC_STOP"
         private const val EXTRA_STATUS = "status"
+        private val activeOrPending = AtomicBoolean(false)
 
         fun start(context: Context, status: String) {
             val intent = Intent(context, MicForegroundService::class.java).putExtra(EXTRA_STATUS, status)
             try {
+                activeOrPending.set(true)
                 context.startForegroundService(intent)
-            } catch (_: Exception) {
-                // Si el sistema rechaza FGS temporalmente, el AccessibilityService sigue funcionando
+            } catch (err: Exception) {
+                activeOrPending.set(false)
+                Log.w(TAG, "startForegroundService rechazado", err)
             }
         }
 
         fun stop(context: Context) {
+            if (!activeOrPending.getAndSet(false)) return
             val intent = Intent(context, MicForegroundService::class.java).setAction(ACTION_STOP)
             try {
                 context.startService(intent)
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                try { context.stopService(Intent(context, MicForegroundService::class.java)) } catch (_: Exception) {}
+            }
         }
     }
 }

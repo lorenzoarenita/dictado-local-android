@@ -35,6 +35,8 @@ import dev.dictadolocal.android.core.SherpaOnnxParakeetEngine
 import dev.dictadolocal.android.core.UserDataStore
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -73,12 +75,15 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     private var imeEverObserved = false
 
     private val processingJobs = AtomicInteger(0)
+    private val destroyed = AtomicBoolean(false)
+    private val historyLock = Any()
     private var recordingFile: File? = null
     private var recordingPcmFile: File? = null
     private var recordingContextSnippet: String = ""
 
     private val broadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (destroyed.get()) return
             when (intent.action) {
                 AppConfig.ACTION_CONFIG_CHANGED -> {
                     config = AppConfig.load(applicationContext)
@@ -99,6 +104,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        destroyed.set(false)
         isRunning = true
         Log.i(TAG, "onServiceConnected")
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -174,22 +180,40 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     }
 
     override fun onDestroy() {
+        destroyed.set(true)
         isRunning = false
         Log.i(TAG, "onDestroy")
         try { unregisterReceiver(broadcastReceiver) } catch (_: Exception) {}
-        pendingFocusCheck?.let { mainHandler.removeCallbacks(it) }
-        pendingFollowUpCheck?.let { mainHandler.removeCallbacks(it) }
-        noticeExpireRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (recorder.isRecording()) {
+        mainHandler.removeCallbacksAndMessages(null)
+        pendingFocusCheck = null
+        pendingFollowUpCheck = null
+        noticeExpireRunnable = null
+
+        if (::recorder.isInitialized && recorder.isRecording()) {
             recorder.stop(cancel = true)
         }
-        SherpaOnnxParakeetEngine.release()
+        recordingFile?.delete()
+        recordingPcmFile?.delete()
+        recordingFile = null
+        recordingPcmFile = null
         MicForegroundService.stop(applicationContext)
+
         detachOverlay("onDestroy")
         releaseLastNode()
-        historyStore.close()
+
+        // Detener productores y cancelar red antes de cerrar recursos compartidos
+        OpenAiCompatibleClient.cancelDictationCalls()
         networkPool.shutdownNow()
         warmupPool.shutdownNow()
+        try { networkPool.awaitTermination(300, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        synchronized(historyLock) {
+            if (::historyStore.isInitialized) {
+                historyStore.close()
+            }
+        }
+        SherpaOnnxParakeetEngine.release()
         super.onDestroy()
     }
 
@@ -210,6 +234,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     }
 
     private fun evaluateVisibility() {
+        if (destroyed.get()) return
         try {
             evaluateVisibilityUnsafe()
         } catch (err: Throwable) {
@@ -335,6 +360,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     }
 
     private fun ensureOverlayAttached(reason: String = "unspecified") {
+        if (destroyed.get()) return
         val existing = overlayView
         // WindowManagerGlobal.addView() asigna view.parent síncronamente, mientras que
         // view.isAttachedToWindow solo pasa a true en el siguiente frame de Choreographer.
@@ -488,7 +514,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     }
 
     override fun onStartRecording() {
-        if (recorder.isRecording()) return
+        if (destroyed.get() || recorder.isRecording()) return
         config = AppConfig.load(applicationContext)
 
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -534,10 +560,10 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
             recorder.start(
                 targetFile = aacFile,
                 pcmOutFile = pcmFile,
-                onMaxDurationReached = { mainHandler.post { onStopRecording() } },
+                onMaxDurationReached = { mainHandler.post { if (!destroyed.get()) onStopRecording() } },
                 onDeadMic = {
                     mainHandler.post {
-                        if (!recorder.isRecording()) return@post
+                        if (destroyed.get() || !recorder.isRecording()) return@post
                         recorder.stop(cancel = true)
                         recordingFile?.delete()
                         recordingPcmFile?.delete()
@@ -549,7 +575,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
                 },
                 onCaptureError = { reason ->
                     mainHandler.post {
-                        if (!recorder.isRecording()) return@post
+                        if (destroyed.get() || !recorder.isRecording()) return@post
                         recorder.stop(cancel = true)
                         recordingFile?.delete()
                         recordingPcmFile?.delete()
@@ -598,28 +624,23 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     }
 
     override fun onStopRecording() {
-        if (!recorder.isRecording()) return
+        if (destroyed.get() || !recorder.isRecording()) return
         hapticTick(14L)
         val outcome = recorder.stop(cancel = false)
         recordingFile = null
         recordingPcmFile = null
+        // El micrófono ya se liberó: detener el FGS de tipo microphone inmediatamente
+        MicForegroundService.stop(applicationContext)
 
         if (outcome.deadMic) {
-            maybeStopForeground()
             showNotice(CanvasOverlayView.NoticeKind.MICROPHONE, "Revisa el micrófono", 5000L)
             return
         }
         val audioFile = outcome.pcmFile ?: outcome.file
         if (outcome.tooShort || audioFile == null) {
-            maybeStopForeground()
             showNotice(CanvasOverlayView.NoticeKind.NEUTRAL, "Grabación muy corta", 1400L)
             return
         }
-
-        val count = processingJobs.incrementAndGet()
-        MicForegroundService.start(applicationContext, "Transcribiendo…")
-        overlayView?.setProcessing(count)
-        updateOverlayPosition()
 
         val destLabel = lastDestinationApp
         val destPkg = lastDestinationPackage
@@ -628,58 +649,100 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         val isPcm = outcome.pcmFile != null
         val contextSnippet = recordingContextSnippet
 
-        networkPool.execute {
-            processAudioJob(audioFile, isPcm, duration, destLabel, destPkg, cfgSnapshot, contextSnippet, retryEntryId = null)
-        }
+        enqueueAudioJob(
+            audioFile = audioFile,
+            isPcmLocal = isPcm,
+            durationSec = duration,
+            destination = destLabel,
+            destinationPkg = destPkg,
+            cfg = cfgSnapshot,
+            contextSnippet = contextSnippet,
+            retryEntryId = null,
+        )
     }
 
     override fun onCancelRecording() {
-        if (!recorder.isRecording()) return
+        if (destroyed.get() || !recorder.isRecording()) return
         hapticTick(10L)
         recorder.stop(cancel = true)
         recordingFile?.delete()
         recordingPcmFile?.delete()
         recordingFile = null
         recordingPcmFile = null
-        maybeStopForeground()
+        MicForegroundService.stop(applicationContext)
         showNotice(CanvasOverlayView.NoticeKind.NEUTRAL, "Cancelado", 1200L)
     }
 
     override fun onRetryFailed() {
+        if (destroyed.get()) return
         val id = lastFailedEntryId ?: return
         retryEntryById(id)
     }
 
     private fun retryEntryById(entryId: Long) {
-        val entry = historyStore.getById(entryId) ?: return
+        if (destroyed.get()) return
+        val entry = synchronized(historyLock) {
+            if (destroyed.get() || !::historyStore.isInitialized) null else historyStore.getById(entryId)
+        } ?: return
         val path = entry.audioPath ?: return
         val file = File(path)
         if (!file.exists()) {
             showNotice(CanvasOverlayView.NoticeKind.ALERT, "Audio temporal no disponible", 3000L)
             return
         }
-        val count = processingJobs.incrementAndGet()
-        MicForegroundService.start(applicationContext, "Reintentando…")
-        if (!recorder.isRecording()) {
-            clearNoticeTimer()
-            ensureOverlayAttached("retry-entry")
-            overlayView?.setProcessing(count)
-            updateOverlayPosition()
-        }
 
         val cfgSnapshot = AppConfig.load(applicationContext)
         val isPcm = file.name.endsWith(".pcm")
-        networkPool.execute {
-            processAudioJob(
-                audioFile = file,
-                isPcmLocal = isPcm,
-                durationSec = entry.durationSec ?: 0.0,
-                destination = entry.destination,
-                destinationPkg = null,
-                cfg = cfgSnapshot,
-                contextSnippet = "",
-                retryEntryId = entryId
-            )
+        enqueueAudioJob(
+            audioFile = file,
+            isPcmLocal = isPcm,
+            durationSec = entry.durationSec ?: 0.0,
+            destination = entry.destination,
+            destinationPkg = null,
+            cfg = cfgSnapshot,
+            contextSnippet = "",
+            retryEntryId = entryId,
+        )
+    }
+
+    private fun enqueueAudioJob(
+        audioFile: File,
+        isPcmLocal: Boolean,
+        durationSec: Double,
+        destination: String?,
+        destinationPkg: String?,
+        cfg: AppConfig,
+        contextSnippet: String,
+        retryEntryId: Long?,
+    ) {
+        if (destroyed.get()) return
+        val count = processingJobs.incrementAndGet()
+        if (!recorder.isRecording()) {
+            clearNoticeTimer()
+            ensureOverlayAttached("enqueue-job")
+            overlayView?.setProcessing(count)
+            updateOverlayPosition()
+        }
+        try {
+            networkPool.execute {
+                processAudioJob(
+                    audioFile = audioFile,
+                    isPcmLocal = isPcmLocal,
+                    durationSec = durationSec,
+                    destination = destination,
+                    destinationPkg = destinationPkg,
+                    cfg = cfg,
+                    contextSnippet = contextSnippet,
+                    retryEntryId = retryEntryId,
+                )
+            }
+        } catch (err: Throwable) {
+            Log.w(TAG, "No se pudo encolar trabajo de transcripción", err)
+            finishJob()
+            if (retryEntryId == null) {
+                persistFailedAudio(audioFile)
+            }
+            showNotice(CanvasOverlayView.NoticeKind.ALERT, "Servicio detenido", 3000L)
         }
     }
 
@@ -695,24 +758,32 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         contextSnippet: String,
         retryEntryId: Long?,
     ) {
-        val apiKey = SecureKeyStore.loadApiKey(applicationContext)
-        val dictEntries = UserDataStore.loadDictionary(applicationContext)
-        val dictPrompt = UserDataStore.dictionaryAsPrompt(dictEntries)
-        val snippets = UserDataStore.loadSnippets(applicationContext)
-        val styles = UserDataStore.loadStyles(applicationContext)
-        val appStyle = styles.forCategory(AppCategory.forPackage(destinationPkg))
-
+        var handedOffToMain = false
         try {
+            if (destroyed.get()) return
+            val apiKey = SecureKeyStore.loadApiKey(applicationContext)
+            val dictEntries = UserDataStore.loadDictionary(applicationContext)
+            val dictPrompt = UserDataStore.dictionaryAsPrompt(dictEntries)
+            val snippets = UserDataStore.loadSnippets(applicationContext)
+            val styles = UserDataStore.loadStyles(applicationContext)
+            val appStyle = styles.forCategory(AppCategory.forPackage(destinationPkg))
+
             val stt = if (isPcmLocal) {
                 SherpaOnnxParakeetEngine.transcribePcmFile(applicationContext, audioFile)
             } else {
                 OpenAiCompatibleClient.transcribe(audioFile, cfg, apiKey, contextSnippet, dictPrompt)
             }
+            if (destroyed.get()) return
             if (stt.text.isBlank()) {
                 audioFile.delete()
-                mainHandler.post {
-                    finishJob()
-                    showNotice(CanvasOverlayView.NoticeKind.NEUTRAL, "Sin texto reconocido", 1800L)
+                handedOffToMain = mainHandler.post {
+                    try {
+                        if (!destroyed.get()) {
+                            showNotice(CanvasOverlayView.NoticeKind.NEUTRAL, "Sin texto reconocido", 1800L)
+                        }
+                    } finally {
+                        finishJob()
+                    }
                 }
                 return
             }
@@ -736,6 +807,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
             } else {
                 null
             }
+            if (destroyed.get()) return
             val rawCandidate = corrected?.text ?: UserDataStore.applyLocalStyle(afterSnippets, appStyle)
             val finalText = UserDataStore.applySnippets(
                 UserDataStore.applyDictionaryAliases(rawCandidate, dictEntries),
@@ -746,62 +818,80 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
             // Borrar audio temporal tras transcribir con éxito
             audioFile.delete()
 
-            mainHandler.post {
-                val liveFocused = try {
-                    findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                } catch (_: Exception) {
-                    null
-                }
-                val sameApp = destinationPkg == null ||
-                    liveFocused?.packageName?.toString() == destinationPkg
-                val targetNode = when {
-                    liveFocused != null && sameApp -> liveFocused
-                    destinationPkg == null -> lastEditableNode
-                    else -> null // El usuario cambió de app mientras transcribía: ir a portapapeles
-                }
-                val result = TextInserter.insert(
-                    context = applicationContext,
-                    targetNode = targetNode,
-                    text = finalText,
-                    autoInsert = cfg.autoInsert
-                )
-                if (liveFocused != null && liveFocused !== lastEditableNode) {
-                    try { liveFocused.recycle() } catch (_: Exception) {}
-                }
-
-                if (retryEntryId != null) {
-                    historyStore.updateAfterRetry(
-                        entryId = retryEntryId,
+            handedOffToMain = mainHandler.post {
+                var finished = false
+                try {
+                    if (destroyed.get()) return@post
+                    val liveFocused = try {
+                        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val sameApp = destinationPkg == null ||
+                        liveFocused?.packageName?.toString() == destinationPkg
+                    val targetNode = when {
+                        liveFocused != null && sameApp -> liveFocused
+                        destinationPkg == null -> lastEditableNode
+                        else -> null // El usuario cambió de app mientras transcribía: ir a portapapeles
+                    }
+                    val result = TextInserter.insert(
+                        context = applicationContext,
+                        targetNode = targetNode,
                         text = finalText,
-                        state = result.state,
-                        reason = result.reason,
-                        raw = rawText
+                        autoInsert = cfg.autoInsert
                     )
-                } else {
-                    historyStore.add(
-                        text = finalText,
-                        state = result.state,
-                        reason = result.reason,
-                        destination = destination,
-                        durationSec = durationSec,
-                        raw = rawText
-                    )
-                }
-                lastFailedEntryId = null
-                finishJob()
-                hapticTick(22L)
+                    if (liveFocused != null && liveFocused !== lastEditableNode) {
+                        try { liveFocused.recycle() } catch (_: Exception) {}
+                    }
 
-                when (result.state) {
-                    HistoryStore.STATE_INSERTED ->
-                        showNotice(CanvasOverlayView.NoticeKind.INSERTED, "Escrito", 1200L)
-                    HistoryStore.STATE_PASTED ->
-                        showNotice(CanvasOverlayView.NoticeKind.PASTED, "Pegado", 2000L)
-                    else ->
-                        showNotice(CanvasOverlayView.NoticeKind.CLIPBOARD, "Copiado al portapapeles", 4500L)
+                    synchronized(historyLock) {
+                        if (!destroyed.get() && ::historyStore.isInitialized) {
+                            try {
+                                if (retryEntryId != null) {
+                                    historyStore.updateAfterRetry(
+                                        entryId = retryEntryId,
+                                        text = finalText,
+                                        state = result.state,
+                                        reason = result.reason,
+                                        raw = rawText
+                                    )
+                                } else {
+                                    historyStore.add(
+                                        text = finalText,
+                                        state = result.state,
+                                        reason = result.reason,
+                                        destination = destination,
+                                        durationSec = durationSec,
+                                        raw = rawText
+                                    )
+                                }
+                            } catch (dbErr: Exception) {
+                                Log.w(TAG, "Error guardando historial tras transcripción", dbErr)
+                            }
+                        }
+                    }
+                    lastFailedEntryId = null
+                    finished = true
+                    finishJob()
+                    hapticTick(22L)
+
+                    when (result.state) {
+                        HistoryStore.STATE_INSERTED ->
+                            showNotice(CanvasOverlayView.NoticeKind.INSERTED, "Escrito", 1200L)
+                        HistoryStore.STATE_PASTED ->
+                            showNotice(CanvasOverlayView.NoticeKind.PASTED, "Pegado", 2000L)
+                        else ->
+                            showNotice(CanvasOverlayView.NoticeKind.CLIPBOARD, "Copiado al portapapeles", 4500L)
+                    }
+                } catch (err: Throwable) {
+                    Log.w(TAG, "Error finalizando transcripción en hilo principal", err)
+                } finally {
+                    if (!finished) finishJob()
                 }
             }
         } catch (err: Throwable) {
-            // Nunca dejar escapar una excepción en :service (evita que Android desactive Accesibilidad)
+            if (destroyed.get()) return
+            // Nunca dejar escapar una excepción en el servicio (evita que Android desactive Accesibilidad)
             val isFatal = (err as? ApiException)?.fatal == true
             val savedPath = if (isFatal) null else persistFailedAudio(audioFile)
             if (savedPath == null) audioFile.delete()
@@ -810,29 +900,56 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
                 is OutOfMemoryError -> "Sin memoria suficiente"
                 else -> "Error: ${err.message?.take(48) ?: err.javaClass.simpleName}"
             }
-            val entryId = if (retryEntryId != null) {
-                historyStore.updateAfterRetry(retryEntryId, "", HistoryStore.STATE_FAILED, errMsg, null)
-                retryEntryId
-            } else {
-                historyStore.add(
-                    text = "",
-                    state = HistoryStore.STATE_FAILED,
-                    reason = errMsg,
-                    destination = destination,
-                    durationSec = durationSec,
-                    audioPath = savedPath
-                )
-            }
-            mainHandler.post {
-                lastFailedEntryId = if (savedPath != null) entryId else null
-                finishJob()
-                val label = if (savedPath != null) "$errMsg · Reintentar" else errMsg
-                val kind = if (savedPath != null) {
-                    CanvasOverlayView.NoticeKind.ERROR_RETRY
+            val entryId = synchronized(historyLock) {
+                if (destroyed.get() || !::historyStore.isInitialized) {
+                    null
                 } else {
-                    CanvasOverlayView.NoticeKind.ALERT
+                    try {
+                        if (retryEntryId != null) {
+                            historyStore.updateAfterRetry(retryEntryId, "", HistoryStore.STATE_FAILED, errMsg, null)
+                            retryEntryId
+                        } else {
+                            historyStore.add(
+                                text = "",
+                                state = HistoryStore.STATE_FAILED,
+                                reason = errMsg,
+                                destination = destination,
+                                durationSec = durationSec,
+                                audioPath = savedPath
+                            )
+                        }
+                    } catch (dbErr: Exception) {
+                        Log.w(TAG, "Error guardando fallo en historial", dbErr)
+                        null
+                    }
                 }
-                showNotice(kind, label, if (savedPath != null) 7500L else 5500L)
+            }
+            handedOffToMain = mainHandler.post {
+                var finished = false
+                try {
+                    if (destroyed.get()) return@post
+                    lastFailedEntryId = if (savedPath != null && entryId != null) entryId else null
+                    finished = true
+                    finishJob()
+                    val label = if (savedPath != null && entryId != null) "$errMsg · Reintentar" else errMsg
+                    val kind = if (savedPath != null && entryId != null) {
+                        CanvasOverlayView.NoticeKind.ERROR_RETRY
+                    } else {
+                        CanvasOverlayView.NoticeKind.ALERT
+                    }
+                    showNotice(kind, label, if (savedPath != null && entryId != null) 7500L else 5500L)
+                } catch (uiErr: Throwable) {
+                    Log.w(TAG, "Error mostrando aviso de fallo", uiErr)
+                } finally {
+                    if (!finished) finishJob()
+                }
+            }
+        } finally {
+            if (!handedOffToMain) {
+                val posted = mainHandler.post { finishJob() }
+                if (!posted) {
+                    processingJobs.decrementAndGet().coerceAtLeast(0)
+                }
             }
         }
     }
@@ -856,18 +973,19 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
 
     private fun finishJob() {
         val remaining = processingJobs.decrementAndGet().coerceAtLeast(0)
+        if (destroyed.get()) return
         if (remaining > 0) {
             if (!recorder.isRecording()) {
                 overlayView?.setProcessing(remaining)
                 updateOverlayPosition()
             }
-        } else {
-            maybeStopForeground()
+        } else if (!recorder.isRecording() && noticeExpireRunnable == null) {
+            evaluateVisibility()
         }
     }
 
     private fun maybeStopForeground() {
-        if (!recorder.isRecording() && processingJobs.get() <= 0) {
+        if (!recorder.isRecording()) {
             MicForegroundService.stop(applicationContext)
         }
     }
@@ -880,8 +998,8 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     }
 
     private fun showNotice(kind: CanvasOverlayView.NoticeKind, text: String, durationMs: Long) {
-        // Nunca pisar una grabación en curso con el aviso de un dictado previo
-        if (recorder.isRecording()) return
+        // Nunca pisar una grabación en curso ni resucitar overlay tras onDestroy()
+        if (destroyed.get() || recorder.isRecording()) return
         clearNoticeTimer()
         ensureOverlayAttached("notice-$kind")
         overlayView?.setNotice(kind, text)

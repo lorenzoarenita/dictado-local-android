@@ -45,6 +45,8 @@ object OpenAiCompatibleClient {
         "openai/gpt-oss-20b",
     )
 
+    private const val TAG_DICTATION = "dictado_http"
+
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val AUDIO_MP4 = "audio/mp4".toMediaType()
     private val FENCED_CODE = Regex("^```[a-zA-Z0-9]*\\n(.*)```$", RegexOption.DOT_MATCHES_ALL)
@@ -57,11 +59,24 @@ object OpenAiCompatibleClient {
         .retryOnConnectionFailure(true)
         .build()
 
+    fun cancelDictationCalls() {
+        try {
+            for (call in http.dispatcher.queuedCalls()) {
+                if (call.request().tag() == TAG_DICTATION) call.cancel()
+            }
+            for (call in http.dispatcher.runningCalls()) {
+                if (call.request().tag() == TAG_DICTATION) call.cancel()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     fun warmup(config: AppConfig, apiKey: String) {
         if (apiKey.isBlank()) return
         val base = config.apiBaseUrl.trimEnd('/')
         val req = Request.Builder()
             .url("$base/models")
+            .tag(TAG_DICTATION)
             .head()
             .header("Authorization", "Bearer $apiKey")
             .header("User-Agent", "dictado-local-android/1.1")
@@ -93,6 +108,9 @@ object OpenAiCompatibleClient {
         val started = System.nanoTime()
         var lastError = "Ningún modelo respondió"
         for (model in models) {
+            if (Thread.currentThread().isInterrupted) {
+                throw ApiException("Transcripción cancelada", fatal = false)
+            }
             try {
                 val multipart = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
@@ -112,6 +130,7 @@ object OpenAiCompatibleClient {
 
                 val request = Request.Builder()
                     .url(url)
+                    .tag(TAG_DICTATION)
                     .header("Authorization", "Bearer $apiKey")
                     .header("Accept", "application/json")
                     .header("User-Agent", "dictado-local-android/1.1")
@@ -214,6 +233,9 @@ object OpenAiCompatibleClient {
 
         var lastError = "Ningún modelo de corrección respondió"
         for (model in models) {
+            if (Thread.currentThread().isInterrupted) {
+                throw ApiException("Corrección cancelada", fatal = false)
+            }
             try {
                 val bodyJson = JSONObject().apply {
                     put("model", model)
@@ -232,6 +254,7 @@ object OpenAiCompatibleClient {
 
                 val request = Request.Builder()
                     .url(url)
+                    .tag(TAG_DICTATION)
                     .header("Authorization", "Bearer $apiKey")
                     .header("Accept", "application/json")
                     .header("User-Agent", "dictado-local-android/1.1")
