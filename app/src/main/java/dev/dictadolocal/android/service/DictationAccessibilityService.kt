@@ -183,7 +183,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         }
         SherpaOnnxParakeetEngine.release()
         MicForegroundService.stop(applicationContext)
-        detachOverlay()
+        detachOverlay("onDestroy")
         releaseLastNode()
         historyStore.close()
         networkPool.shutdownNow()
@@ -218,7 +218,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     private fun evaluateVisibilityUnsafe() {
         // Nunca ocultar mientras se graba, procesa o hay un aviso activo
         if (recorder.isRecording() || processingJobs.get() > 0 || noticeExpireRunnable != null) {
-            ensureOverlayAttached()
+            ensureOverlayAttached("active-state(rec=${recorder.isRecording()},jobs=${processingJobs.get()},notice=${noticeExpireRunnable != null})")
             return
         }
 
@@ -233,7 +233,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
             if (focused.isPassword) {
                 focused.recycle()
                 releaseLastNode()
-                detachOverlay()
+                detachOverlay("password")
                 return
             }
             if (focused.isEditable) {
@@ -241,7 +241,8 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
                 if (pkg == packageName) {
                     focused.recycle()
                     if (!config.forceShowBubble) {
-                        detachOverlay()
+                        releaseLastNode()
+                        detachOverlay("own-app-editable")
                         return
                     }
                 } else {
@@ -260,22 +261,36 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         // o en ROMs (como Xiaomi MIUI/HyperOS) que no exponen TYPE_INPUT_METHOD en getWindows()
         // siempre que haya un campo editable enfocado.
         val imeVisible = isImeWindowVisible()
-        if (imeVisible || config.forceShowBubble || (!imeEverObserved && focusedEditableNow)) {
-            ensureOverlayAttached()
+        if (imeVisible) {
+            pendingFollowUpCheck?.let { mainHandler.removeCallbacks(it) }
+            pendingFollowUpCheck = null
+        }
+        val shouldShow = imeVisible || config.forceShowBubble || (!imeEverObserved && focusedEditableNow)
+        if (shouldShow) {
+            val reason = when {
+                imeVisible -> "ime"
+                config.forceShowBubble -> "forced"
+                else -> "focused-no-ime-api"
+            }
+            ensureOverlayAttached(reason)
             overlayView?.setBubbleIdle()
             updateOverlayPosition()
         } else {
-            detachOverlay()
+            releaseLastNode()
+            detachOverlay("no-input(ime=$imeVisible,focused=$focusedEditableNow,forced=${config.forceShowBubble},imeObs=$imeEverObserved)")
         }
     }
 
     private fun isImeWindowVisible(): Boolean {
         return try {
+            val metrics = resources.displayMetrics
+            val screenW = metrics.widthPixels
+            val screenH = metrics.heightPixels
             val rect = Rect()
             val visible = windows?.any { win ->
                 if (win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return@any false
                 win.getBoundsInScreen(rect)
-                rect.height() > 80
+                rect.intersect(0, 0, screenW, screenH) && rect.height() > 80 && rect.width() > 80
             } == true
             if (visible) imeEverObserved = true
             visible
@@ -317,10 +332,28 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         }
     }
 
-    private fun ensureOverlayAttached() {
-        if (overlayAttached && overlayView?.isAttachedToWindow == true) return
-        overlayAttached = false
-        val view = overlayView ?: CanvasOverlayView(this, this).also {
+    private fun ensureOverlayAttached(reason: String = "unspecified") {
+        val existing = overlayView
+        // WindowManagerGlobal.addView() asigna view.parent síncronamente, mientras que
+        // view.isAttachedToWindow solo pasa a true en el siguiente frame de Choreographer.
+        // Comprobar ambos evita volver a llamar addView() sobre la misma vista (que lanzaba
+        // IllegalStateException y ponía overlayAttached = false dejando la vista zombie en pantalla).
+        if (existing != null && (existing.parent != null || existing.isAttachedToWindow)) {
+            if (!overlayAttached) {
+                Log.w(
+                    TAG,
+                    "ensureOverlayAttached($reason): resyncing overlayAttached=true (parent=${existing.parent != null}, attached=${existing.isAttachedToWindow})"
+                )
+                overlayAttached = true
+            }
+            syncOverlayAppearance()
+            return
+        }
+        if (overlayAttached) {
+            Log.w(TAG, "ensureOverlayAttached($reason): overlayAttached was true without parent/window, re-attaching")
+            overlayAttached = false
+        }
+        val view = existing ?: CanvasOverlayView(this, this).also {
             overlayView = it
         }
         syncOverlayAppearance()
@@ -346,16 +379,23 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         try {
             windowManager.addView(view, params)
             overlayAttached = true
+            Log.i(TAG, "Overlay attached ($reason, type=ACCESSIBILITY)")
         } catch (err: Exception) {
-            Log.w(TAG, "TYPE_ACCESSIBILITY_OVERLAY failed, trying fallback", err)
+            if (view.parent != null || view.isAttachedToWindow) {
+                overlayAttached = true
+                Log.w(TAG, "Overlay already added during attach ($reason)", err)
+                return
+            }
+            Log.w(TAG, "TYPE_ACCESSIBILITY_OVERLAY failed ($reason), trying fallback", err)
             if (Settings.canDrawOverlays(this)) {
                 try {
                     params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                     windowManager.addView(view, params)
                     overlayAttached = true
+                    Log.i(TAG, "Overlay attached ($reason, type=APPLICATION)")
                 } catch (fallbackErr: Exception) {
-                    Log.w(TAG, "TYPE_APPLICATION_OVERLAY fallback failed", fallbackErr)
-                    overlayAttached = false
+                    Log.w(TAG, "TYPE_APPLICATION_OVERLAY fallback failed ($reason)", fallbackErr)
+                    overlayAttached = view.parent != null || view.isAttachedToWindow
                 }
             } else {
                 overlayAttached = false
@@ -363,13 +403,33 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         }
     }
 
-    private fun detachOverlay() {
-        if (!overlayAttached) return
-        val view = overlayView ?: return
+    private fun detachOverlay(reason: String = "unspecified") {
+        val view = overlayView
+        if (view == null) {
+            overlayAttached = false
+            return
+        }
+        val inWindowManager = overlayAttached || view.parent != null || view.isAttachedToWindow
+        if (!inWindowManager) return
         try {
-            windowManager.removeView(view)
-        } catch (_: Exception) {}
-        overlayAttached = false
+            windowManager.removeViewImmediate(view)
+        } catch (err: Exception) {
+            Log.w(TAG, "removeViewImmediate failed ($reason), trying removeView", err)
+            try {
+                windowManager.removeView(view)
+            } catch (err2: Exception) {
+                Log.w(TAG, "removeView failed ($reason)", err2)
+            }
+        }
+        val stillAttached = view.parent != null || view.isAttachedToWindow
+        overlayAttached = stillAttached
+        if (!stillAttached) {
+            overlayView = null
+            overlayParams = null
+            Log.i(TAG, "Overlay detached ($reason)")
+        } else {
+            Log.w(TAG, "Overlay remained attached after detach attempt ($reason)")
+        }
     }
 
     private fun updateOverlayPosition() {
@@ -481,7 +541,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
                     }
                 }
             )
-            ensureOverlayAttached()
+            ensureOverlayAttached("start-recording")
             overlayView?.setRecording(recorder.levels) { recorder.levelsWritePos }
             updateOverlayPosition()
         } catch (_: Exception) {
@@ -575,7 +635,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         clearNoticeTimer()
         val count = processingJobs.incrementAndGet()
         MicForegroundService.start(applicationContext, "Reintentando…")
-        ensureOverlayAttached()
+        ensureOverlayAttached("retry-entry")
         overlayView?.setProcessing(count)
         updateOverlayPosition()
 
@@ -793,7 +853,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         // Nunca pisar una grabación en curso con el aviso de un dictado previo
         if (recorder.isRecording()) return
         clearNoticeTimer()
-        ensureOverlayAttached()
+        ensureOverlayAttached("notice-$kind")
         overlayView?.setNotice(kind, text)
         updateOverlayPosition()
         val r = Runnable {
