@@ -27,7 +27,7 @@ Aplicación de dictado por voz para Android pensada para funcionar **100 % en lo
 ## Instalación y compilación
 
 ### Desde APK (Releases)
-Descarga `DictadoLocal-v1.2.0.apk` desde la sección de **Releases** e instálalo en tu teléfono.
+Descarga `DictadoLocal-v1.2.1.apk` desde la sección de **Releases** e instálalo en tu teléfono.
 
 ### Compilar desde el código fuente
 
