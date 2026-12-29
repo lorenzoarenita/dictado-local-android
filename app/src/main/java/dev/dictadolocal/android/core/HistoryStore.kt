@@ -20,7 +20,7 @@ data class HistoryEntry(
 )
 
 /**
- * Historial en SQLite con modo WAL (seguro entre proceso UI y proceso :service).
+ * Historial en SQLite con modo WAL (acceso concurrente seguro entre UI y servicio).
  * Paridad con dictado_local/history.py: búsqueda sin tildes ni mayúsculas, retención y reintentos.
  */
 class HistoryStore(context: Context) : SQLiteOpenHelper(

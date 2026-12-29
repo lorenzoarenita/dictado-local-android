@@ -1,8 +1,6 @@
 package dev.dictadolocal.android.core
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
@@ -11,12 +9,16 @@ import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Motor local offline Sherpa-ONNX ejecutando NVIDIA Parakeet TDT 0.6B v3 int8 en ARM64.
  * - Carga perezosa (solo cuando el usuario dicta en modo local).
- * - Se descarga automáticamente de RAM tras 2 minutos de inactividad para no consumir
- *   memoria en segundo plano.
+ * - Se descarga automáticamente de RAM tras 2 minutos de inactividad, al apagar pantalla
+ *   o cuando Android notifica presión de memoria, siempre fuera del hilo principal.
  */
 object SherpaOnnxParakeetEngine {
     internal const val SAMPLE_RATE = 16_000
@@ -24,12 +26,30 @@ object SherpaOnnxParakeetEngine {
     internal const val MIN_CHUNK_SAMPLES = 20 * SAMPLE_RATE
     internal const val MIN_TAIL_SAMPLES = 2 * SAMPLE_RATE
     private const val SPLIT_WINDOW_SAMPLES = 512 // 32 ms @ 16 kHz
-    private const val IDLE_UNLOAD_MS = 600_000L // 10 min caliente; se libera antes si Android pide RAM
+    private const val IDLE_UNLOAD_MS = 120_000L // 2 min caliente en reposo
 
     private val lock = Any()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scheduleLock = Any()
+    private val unloadScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "dictado-parakeet-gc").apply { isDaemon = true }
+    }
+    private var pendingUnload: ScheduledFuture<*>? = null
+    private val releaseGeneration = AtomicLong(0L)
     private var recognizer: OfflineRecognizer? = null
-    private val unloadRunnable = Runnable { release() }
+
+    private fun cancelScheduledUnload() {
+        synchronized(scheduleLock) {
+            pendingUnload?.cancel(false)
+            pendingUnload = null
+        }
+    }
+
+    private fun scheduleIdleUnload() {
+        synchronized(scheduleLock) {
+            pendingUnload?.cancel(false)
+            pendingUnload = unloadScheduler.schedule({ release() }, IDLE_UNLOAD_MS, TimeUnit.MILLISECONDS)
+        }
+    }
 
     /**
      * Pre-carga Parakeet en segundo plano mientras el usuario está hablando para que
@@ -37,11 +57,13 @@ object SherpaOnnxParakeetEngine {
      */
     fun warmup(context: Context) {
         if (!ParakeetModelManager.isInstalled(context)) return
+        val gen = releaseGeneration.get()
         try {
             synchronized(lock) {
-                mainHandler.removeCallbacks(unloadRunnable)
+                if (gen != releaseGeneration.get() || Thread.currentThread().isInterrupted) return
+                cancelScheduledUnload()
                 getOrCreateRecognizer(context)
-                mainHandler.postDelayed(unloadRunnable, IDLE_UNLOAD_MS)
+                scheduleIdleUnload()
             }
         } catch (_: Throwable) {
             // Si falla el warmup, el error detallado se mostrará al transcribir.
@@ -66,11 +88,14 @@ object SherpaOnnxParakeetEngine {
 
         val text = try {
             synchronized(lock) {
-                mainHandler.removeCallbacks(unloadRunnable)
+                cancelScheduledUnload()
                 val rec = getOrCreateRecognizer(context)
                 val pieces = ArrayList<String>()
                 var offset = 0
                 while (offset < samples.size) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("Transcripción local cancelada")
+                    }
                     val end = findAudioChunkSplitIndex(samples, offset)
                     val chunk = if (offset == 0 && end == samples.size) {
                         samples
@@ -88,9 +113,12 @@ object SherpaOnnxParakeetEngine {
                     }
                     offset = end
                 }
-                mainHandler.postDelayed(unloadRunnable, IDLE_UNLOAD_MS)
+                scheduleIdleUnload()
                 pieces.joinToString(" ").trim()
             }
+        } catch (err: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw ApiException("Transcripción cancelada", fatal = false)
         } catch (err: OutOfMemoryError) {
             release()
             throw ApiException("Modelo local: memoria insuficiente", fatal = true)
@@ -144,9 +172,24 @@ object SherpaOnnxParakeetEngine {
         }
     }
 
+    /**
+     * Solicita la liberación en segundo plano sin bloquear el hilo principal e invalida
+     * cualquier warmup en vuelo para que no resucite el reconocedor tras onDestroy/remove.
+     */
+    fun releaseAsync() {
+        releaseGeneration.incrementAndGet()
+        cancelScheduledUnload()
+        unloadScheduler.execute { releaseInternal() }
+    }
+
     fun release() {
+        releaseGeneration.incrementAndGet()
+        cancelScheduledUnload()
+        releaseInternal()
+    }
+
+    private fun releaseInternal() {
         synchronized(lock) {
-            mainHandler.removeCallbacks(unloadRunnable)
             try {
                 recognizer?.release()
             } catch (_: Exception) {

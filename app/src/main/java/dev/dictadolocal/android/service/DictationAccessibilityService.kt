@@ -40,11 +40,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Proceso residente :service ultra-ligero:
- * - Solo escucha TYPE_VIEW_FOCUSED y TYPE_WINDOW_STATE_CHANGED con debounce de 120 ms.
+ * Servicio de accesibilidad residente (proceso principal de la app):
+ * - Escucha eventos de foco y ventanas con debounce de 100 ms.
  * - Muestra la burbuja/cápsula en Canvas puro solo cuando hay campo editable sin contraseña
- *   (o cuando forceShowBubble está activo desde el Quick Settings Tile).
- * - Gestiona cola de dictados, pre-calentamiento TLS, audio en streaming y reintentos sin red.
+ *   (o cuando forceShowBubble está activo).
+ * - Gestiona cola de dictados, pre-calentamiento, audio en streaming y reintentos sin red.
  */
 class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.Listener {
 
@@ -102,6 +102,17 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         }
     }
 
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (destroyed.get()) return
+            if (intent.action == Intent.ACTION_SCREEN_OFF &&
+                ::recorder.isInitialized && !recorder.isRecording() && processingJobs.get() <= 0
+            ) {
+                SherpaOnnxParakeetEngine.releaseAsync()
+            }
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         destroyed.set(false)
@@ -122,9 +133,12 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(broadcastReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(broadcastReceiver, filter)
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
         }
         scheduleFocusCheck(100L)
     }
@@ -174,8 +188,26 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW && !recorder.isRecording() && processingJobs.get() <= 0) {
-            SherpaOnnxParakeetEngine.release()
+        // Desde Android 14 (API 34) los niveles TRIM_MEMORY_RUNNING_* no se entregan;
+        // respondemos a TRIM_MEMORY_UI_HIDDEN / TRIM_MEMORY_BACKGROUND en API 34+ y a
+        // TRIM_MEMORY_RUNNING_LOW en versiones anteriores, liberando fuera del hilo principal.
+        @Suppress("DEPRECATION")
+        val shouldRelease = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            level >= TRIM_MEMORY_UI_HIDDEN
+        } else {
+            level >= TRIM_MEMORY_RUNNING_LOW
+        }
+        if (shouldRelease && ::recorder.isInitialized && !recorder.isRecording() && processingJobs.get() <= 0) {
+            SherpaOnnxParakeetEngine.releaseAsync()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        @Suppress("DEPRECATION")
+        super.onLowMemory()
+        if (::recorder.isInitialized && !recorder.isRecording() && processingJobs.get() <= 0) {
+            SherpaOnnxParakeetEngine.releaseAsync()
         }
     }
 
@@ -184,6 +216,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         isRunning = false
         Log.i(TAG, "onDestroy")
         try { unregisterReceiver(broadcastReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(screenOffReceiver) } catch (_: Exception) {}
         mainHandler.removeCallbacksAndMessages(null)
         pendingFocusCheck = null
         pendingFollowUpCheck = null
@@ -213,7 +246,7 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
                 historyStore.close()
             }
         }
-        SherpaOnnxParakeetEngine.release()
+        SherpaOnnxParakeetEngine.releaseAsync()
         super.onDestroy()
     }
 

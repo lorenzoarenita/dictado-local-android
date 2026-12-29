@@ -128,7 +128,7 @@ object ParakeetModelManager {
     }
 
     fun remove(context: Context) {
-        SherpaOnnxParakeetEngine.release()
+        SherpaOnnxParakeetEngine.releaseAsync()
         modelDir(context).deleteRecursively()
         File(context.filesDir, "models/.work-$MODEL_ID").deleteRecursively()
         if (!state.isActive) {

@@ -13,7 +13,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Almacena la clave API cifrada con AES-256-GCM usando Android Keystore.
- * Usa escritura atómica en archivo propio para ser seguro entre procesos (:service y UI).
+ * Usa escritura atómica en archivo propio para evitar corrupción ante escrituras concurrentes.
  */
 object SecureKeyStore {
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
