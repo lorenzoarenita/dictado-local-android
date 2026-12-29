@@ -1,6 +1,7 @@
 package dev.dictadolocal.android.core
 
 import android.content.Context
+import okhttp3.Call
 import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
@@ -12,6 +13,7 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Descarga reanudable, verificación dinámica contra metadatos de GitHub Releases y
@@ -66,13 +68,22 @@ object ParakeetModelManager {
     private const val MIN_FREE_BYTES = 1_300_000_000L
 
     private val listeners = CopyOnWriteArraySet<(DownloadState) -> Unit>()
+    private val installing = AtomicBoolean(false)
+    private val activeCall = AtomicReference<Call?>(null)
 
     @Volatile
     var state: DownloadState = DownloadState()
         private set
 
     val isDownloading: Boolean
-        get() = state.isActive
+        get() = installing.get() || state.isActive
+
+    fun cancelActiveNetworkCall() {
+        try {
+            activeCall.getAndSet(null)?.cancel()
+        } catch (_: Exception) {
+        }
+    }
 
     fun addListener(listener: (DownloadState) -> Unit) {
         listeners.add(listener)
@@ -117,6 +128,7 @@ object ParakeetModelManager {
     }
 
     fun remove(context: Context) {
+        SherpaOnnxParakeetEngine.release()
         modelDir(context).deleteRecursively()
         File(context.filesDir, "models/.work-$MODEL_ID").deleteRecursively()
         if (!state.isActive) {
@@ -129,7 +141,7 @@ object ParakeetModelManager {
         cancelFlag: AtomicBoolean,
         onStateChanged: ((DownloadState) -> Unit)? = null,
     ) {
-        if (isDownloading) return
+        if (!installing.compareAndSet(false, true)) return
         fun emit(s: DownloadState) {
             updateState(s)
             onStateChanged?.invoke(s)
@@ -140,17 +152,28 @@ object ParakeetModelManager {
         } catch (err: InterruptedException) {
             emit(DownloadState(phase = DownloadPhase.IDLE, message = ""))
             throw err
-        } catch (err: Exception) {
+        } catch (err: Throwable) {
+            if (cancelFlag.get() || Thread.currentThread().isInterrupted) {
+                emit(DownloadState(phase = DownloadPhase.IDLE, message = ""))
+                throw InterruptedException("Descarga cancelada")
+            }
+            val msg = when (err) {
+                is OutOfMemoryError -> "Sin memoria suficiente"
+                else -> err.message ?: "Descarga interrumpida"
+            }
             emit(
                 DownloadState(
                     phase = DownloadPhase.ERROR,
                     doneBytes = state.doneBytes,
                     totalBytes = state.totalBytes,
                     percent = state.percent,
-                    message = err.message ?: "Descarga interrumpida",
+                    message = msg,
                 )
             )
             throw err
+        } finally {
+            activeCall.set(null)
+            installing.set(false)
         }
     }
 
@@ -168,7 +191,9 @@ object ParakeetModelManager {
         val metaFile = File(workDir, "meta.txt")
 
         emit(DownloadState(phase = DownloadPhase.CONNECTING, message = "Conectando…"))
-        val remote = fetchRemoteMeta()
+        checkCancelled(cancelFlag)
+        val remote = fetchRemoteMeta(cancelFlag)
+        checkCancelled(cancelFlag)
         val targetSignature = "${remote.expectedSize ?: -1}:${remote.expectedSha256.orEmpty()}"
 
         val prevSignature = if (metaFile.exists()) metaFile.readText().trim() else ""
@@ -191,70 +216,77 @@ object ParakeetModelManager {
             if (existing > 0L) {
                 reqBuilder.header("Range", "bytes=$existing-")
             }
-            OpenAiCompatibleClient.http.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) {
-                    throw IllegalStateException("Error HTTP ${resp.code}")
-                }
-                val append = existing > 0L && resp.code == 206
-                if (!append) {
-                    partFile.delete()
-                    existing = 0L
-                }
-                val body = resp.body ?: throw IllegalStateException("Respuesta vacía")
-                val bodyLen = body.contentLength()
-                val totalBytes = when {
-                    expectedSize != null -> expectedSize
-                    bodyLen > 0L -> existing + bodyLen
-                    else -> 0L
-                }
-                val buf = ByteArray(128 * 1024)
-                var downloaded = existing
-                var lastEmitMs = 0L
-                var lastPct = -1
+            val call = OpenAiCompatibleClient.http.newCall(reqBuilder.build())
+            activeCall.set(call)
+            try {
+                call.execute().use { resp ->
+                    checkCancelled(cancelFlag)
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IllegalStateException("Error HTTP ${resp.code}")
+                    }
+                    val append = existing > 0L && resp.code == 206
+                    if (!append) {
+                        partFile.delete()
+                        existing = 0L
+                    }
+                    val body = resp.body ?: throw IllegalStateException("Respuesta vacía")
+                    val bodyLen = body.contentLength()
+                    val totalBytes = when {
+                        expectedSize != null -> expectedSize
+                        bodyLen > 0L -> existing + bodyLen
+                        else -> 0L
+                    }
+                    val buf = ByteArray(128 * 1024)
+                    var downloaded = existing
+                    var lastEmitMs = 0L
+                    var lastPct = -1
 
-                fun emitDownload(force: Boolean) {
-                    val now = System.currentTimeMillis()
-                    val pct = if (totalBytes > 0L) {
-                        ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                    } else {
-                        0
-                    }
-                    if (!force && pct == lastPct && (now - lastEmitMs) < 250L) return
-                    lastEmitMs = now
-                    lastPct = pct
-                    val msg = if (totalBytes > 0L) {
-                        "$pct % · ${downloaded / 1_000_000} / ${totalBytes / 1_000_000} MB"
-                    } else {
-                        "${downloaded / 1_000_000} MB"
-                    }
-                    emit(
-                        DownloadState(
-                            phase = DownloadPhase.DOWNLOADING,
-                            doneBytes = downloaded,
-                            totalBytes = totalBytes,
-                            percent = pct,
-                            message = msg,
+                    fun emitDownload(force: Boolean) {
+                        val now = System.currentTimeMillis()
+                        val pct = if (totalBytes > 0L) {
+                            ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                        } else {
+                            0
+                        }
+                        if (!force && pct == lastPct && (now - lastEmitMs) < 250L) return
+                        lastEmitMs = now
+                        lastPct = pct
+                        val msg = if (totalBytes > 0L) {
+                            "$pct % · ${downloaded / 1_000_000} / ${totalBytes / 1_000_000} MB"
+                        } else {
+                            "${downloaded / 1_000_000} MB"
+                        }
+                        emit(
+                            DownloadState(
+                                phase = DownloadPhase.DOWNLOADING,
+                                doneBytes = downloaded,
+                                totalBytes = totalBytes,
+                                percent = pct,
+                                message = msg,
+                            )
                         )
-                    )
-                }
+                    }
 
-                emitDownload(force = true)
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile, append).use { out ->
-                        while (true) {
-                            if (cancelFlag.get()) throw InterruptedException("Descarga cancelada")
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            downloaded += n
-                            emitDownload(force = false)
+                    emitDownload(force = true)
+                    body.byteStream().use { input ->
+                        FileOutputStream(partFile, append).use { out ->
+                            while (true) {
+                                checkCancelled(cancelFlag)
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                downloaded += n
+                                emitDownload(force = false)
+                            }
                         }
                     }
+                    emitDownload(force = true)
+                    if (totalBytes > 0L && downloaded != totalBytes) {
+                        throw IllegalStateException("Descarga incompleta")
+                    }
                 }
-                emitDownload(force = true)
-                if (totalBytes > 0L && downloaded != totalBytes) {
-                    throw IllegalStateException("Descarga incompleta")
-                }
+            } finally {
+                activeCall.compareAndSet(call, null)
             }
         }
 
@@ -343,14 +375,25 @@ object ParakeetModelManager {
         )
     }
 
-    private fun fetchRemoteMeta(): RemoteAssetMeta {
+    private fun checkCancelled(cancelFlag: AtomicBoolean) {
+        if (cancelFlag.get() || Thread.currentThread().isInterrupted) {
+            throw InterruptedException("Descarga cancelada")
+        }
+    }
+
+    private fun fetchRemoteMeta(cancelFlag: AtomicBoolean): RemoteAssetMeta {
+        checkCancelled(cancelFlag)
+        var call: Call? = null
         return try {
             val req = Request.Builder()
                 .url(RELEASE_API_URL)
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "dictado-local-android/1.1")
                 .build()
-            OpenAiCompatibleClient.http.newCall(req).execute().use { resp ->
+            call = OpenAiCompatibleClient.http.newCall(req)
+            activeCall.set(call)
+            call.execute().use { resp ->
+                checkCancelled(cancelFlag)
                 if (!resp.isSuccessful) {
                     return RemoteAssetMeta(DOWNLOAD_URL, null, null)
                 }
@@ -372,8 +415,13 @@ object ParakeetModelManager {
                 }
                 RemoteAssetMeta(DOWNLOAD_URL, null, null)
             }
+        } catch (err: InterruptedException) {
+            throw err
         } catch (_: Exception) {
+            checkCancelled(cancelFlag)
             RemoteAssetMeta(DOWNLOAD_URL, null, null)
+        } finally {
+            call?.let { activeCall.compareAndSet(it, null) }
         }
     }
 
@@ -382,7 +430,7 @@ object ParakeetModelManager {
         val buf = ByteArray(256 * 1024)
         FileInputStream(file).use { input ->
             while (true) {
-                if (cancelFlag.get()) throw InterruptedException("Cancelado")
+                checkCancelled(cancelFlag)
                 val n = input.read(buf)
                 if (n <= 0) break
                 md.update(buf, 0, n)
