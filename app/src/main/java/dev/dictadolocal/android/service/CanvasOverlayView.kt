@@ -759,10 +759,16 @@ class CanvasOverlayView(
                 gestureThresholdArmed = false
                 syncViewAlpha()
 
-                if (mode == Mode.BUBBLE && holdToTalk) {
+                if (holdToTalk && (mode == Mode.BUBBLE || mode == Mode.PROCESSING ||
+                        (mode == Mode.NOTICE && noticeKind != NoticeKind.ERROR_RETRY))
+                ) {
                     holdStartedHere = true
                     listener.onStartRecording()
-                    if (useGestureControl) railTarget = 1f
+                    if (mode == Mode.RECORDING) {
+                        if (useGestureControl) railTarget = 1f
+                    } else {
+                        holdStartedHere = false
+                    }
                 } else if (mode == Mode.RECORDING && useGestureControl) {
                     railTarget = 1f
                     puckTarget = 0f
@@ -824,7 +830,7 @@ class CanvasOverlayView(
                 }
 
                 when (mode) {
-                    Mode.BUBBLE -> listener.onStartRecording()
+                    Mode.BUBBLE -> if (!holdToTalk) listener.onStartRecording()
                     Mode.RECORDING -> {
                         if (useGestureControl) {
                             val shouldCancel = dyTotal >= gestureThreshold
@@ -845,11 +851,11 @@ class CanvasOverlayView(
                     Mode.NOTICE -> {
                         if (noticeKind == NoticeKind.ERROR_RETRY) {
                             listener.onRetryFailed()
-                        } else {
+                        } else if (!holdToTalk) {
                             listener.onStartRecording()
                         }
                     }
-                    Mode.PROCESSING -> listener.onStartRecording()
+                    Mode.PROCESSING -> if (!holdToTalk) listener.onStartRecording()
                 }
                 syncViewAlpha()
                 return true

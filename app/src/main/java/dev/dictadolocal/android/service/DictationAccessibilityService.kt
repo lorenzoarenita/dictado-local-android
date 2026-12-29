@@ -658,12 +658,14 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
             showNotice(CanvasOverlayView.NoticeKind.ALERT, "Audio temporal no disponible", 3000L)
             return
         }
-        clearNoticeTimer()
         val count = processingJobs.incrementAndGet()
         MicForegroundService.start(applicationContext, "Reintentando…")
-        ensureOverlayAttached("retry-entry")
-        overlayView?.setProcessing(count)
-        updateOverlayPosition()
+        if (!recorder.isRecording()) {
+            clearNoticeTimer()
+            ensureOverlayAttached("retry-entry")
+            overlayView?.setProcessing(count)
+            updateOverlayPosition()
+        }
 
         val cfgSnapshot = AppConfig.load(applicationContext)
         val isPcm = file.name.endsWith(".pcm")
@@ -855,8 +857,10 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
     private fun finishJob() {
         val remaining = processingJobs.decrementAndGet().coerceAtLeast(0)
         if (remaining > 0) {
-            overlayView?.setProcessing(remaining)
-            updateOverlayPosition()
+            if (!recorder.isRecording()) {
+                overlayView?.setProcessing(remaining)
+                updateOverlayPosition()
+            }
         } else {
             maybeStopForeground()
         }
@@ -884,7 +888,13 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         updateOverlayPosition()
         val r = Runnable {
             noticeExpireRunnable = null
-            if (!recorder.isRecording() && processingJobs.get() <= 0) {
+            if (recorder.isRecording()) return@Runnable
+            val remaining = processingJobs.get()
+            if (remaining > 0) {
+                ensureOverlayAttached("notice-expired-processing")
+                overlayView?.setProcessing(remaining)
+                updateOverlayPosition()
+            } else {
                 evaluateVisibility()
             }
         }
