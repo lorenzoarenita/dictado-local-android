@@ -51,8 +51,10 @@ class StreamingAudioRecorder(private val context: Context) {
         private const val TRAILING_KEEP_SAMPLES = 5_120L // ~320 ms de margen final @ 16 kHz
     }
 
+    private val sessionActive = AtomicBoolean(false)
     private val running = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
+    private val focusLock = Any()
 
     // Ring buffer lock-free para niveles de envolvente (cero allocations en lectura)
     val levels = FloatArray(LEVELS_CAPACITY)
@@ -79,8 +81,10 @@ class StreamingAudioRecorder(private val context: Context) {
         pcmOutFile: File? = null,
         onMaxDurationReached: (() -> Unit)? = null,
         onDeadMic: (() -> Unit)? = null,
+        onCaptureError: ((String) -> Unit)? = null,
     ) {
-        if (!running.compareAndSet(false, true)) return
+        if (!sessionActive.compareAndSet(false, true)) return
+        running.set(true)
         cancelled.set(false)
         finalOutcome = null
         outputFile = targetFile
@@ -90,28 +94,41 @@ class StreamingAudioRecorder(private val context: Context) {
         elapsedSec = 0.0
         deadMicDetected = false
 
-        acquireAudioFocusAndBluetooth()
+        var record: AudioRecord? = null
+        try {
+            acquireAudioFocusAndBluetooth()
 
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(SAMPLE_RATE / 5)
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(SAMPLE_RATE / 5)
 
-        val record = createAudioRecord(minBuf * 2)
-        if (record == null) {
-            releaseAudioFocusAndBluetooth()
+            record = createAudioRecord(minBuf * 2)
+                ?: throw IllegalStateException("No se pudo inicializar el micrófono")
+
+            val activeRecord = record
+            val thread = Thread({
+                runCaptureLoop(
+                    activeRecord,
+                    targetFile,
+                    pcmOutFile,
+                    onMaxDurationReached,
+                    onDeadMic,
+                    onCaptureError
+                )
+            }, "dictado-audio-capture").apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+            workerThread = thread
+        } catch (err: Throwable) {
+            try { record?.release() } catch (_: Exception) {}
             running.set(false)
-            throw IllegalStateException("No se pudo inicializar el micrófono")
+            releaseAudioFocusAndBluetooth()
+            sessionActive.set(false)
+            throw err
         }
-
-        val thread = Thread({
-            runCaptureLoop(record, targetFile, pcmOutFile, onMaxDurationReached, onDeadMic)
-        }, "dictado-audio-capture").apply {
-            priority = Thread.MAX_PRIORITY
-            start()
-        }
-        workerThread = thread
     }
 
     fun stop(cancel: Boolean = false): RecordingOutcome {
@@ -124,6 +141,7 @@ class StreamingAudioRecorder(private val context: Context) {
         }
         workerThread = null
         releaseAudioFocusAndBluetooth()
+        sessionActive.set(false)
         return finalOutcome ?: RecordingOutcome(
             file = null,
             pcmFile = null,
@@ -135,7 +153,7 @@ class StreamingAudioRecorder(private val context: Context) {
         )
     }
 
-    fun isRecording(): Boolean = running.get()
+    fun isRecording(): Boolean = sessionActive.get()
 
     private fun runCaptureLoop(
         record: AudioRecord,
@@ -143,6 +161,7 @@ class StreamingAudioRecorder(private val context: Context) {
         pcmOutFile: File?,
         onMaxDurationReached: (() -> Unit)?,
         onDeadMic: (() -> Unit)?,
+        onCaptureError: ((String) -> Unit)?,
     ) {
         var codec: MediaCodec? = null
         var muxer: MediaMuxer? = null
@@ -153,6 +172,8 @@ class StreamingAudioRecorder(private val context: Context) {
         var encodedSamples = 0L
         var lastVoiceEncodedSamples = 0L
         var speechStarted = false
+        var maxDurationHit = false
+        var captureErrorReason: String? = null
         val startNs = System.nanoTime()
 
         try {
@@ -245,7 +266,8 @@ class StreamingAudioRecorder(private val context: Context) {
             while (running.get()) {
                 val read = record.read(pcmShort, 0, frameSamples, AudioRecord.READ_BLOCKING)
                 if (read < 0) {
-                    // Micrófono o auricular Bluetooth desconectado: salir limpio sin consumir CPU
+                    // Micrófono o auricular Bluetooth desconectado: salir limpio y avisar al servicio
+                    captureErrorReason = "Micrófono desconectado"
                     running.set(false)
                     break
                 }
@@ -275,12 +297,11 @@ class StreamingAudioRecorder(private val context: Context) {
                 if (elapsedSec > DEAD_MIC_SEC && peakLevel == 0f) {
                     deadMicDetected = true
                     running.set(false)
-                    onDeadMic?.invoke()
                     break
                 }
                 if (elapsedSec >= MAX_DURATION_SEC) {
+                    maxDurationHit = true
                     running.set(false)
-                    onMaxDurationReached?.invoke()
                     break
                 }
 
@@ -328,8 +349,11 @@ class StreamingAudioRecorder(private val context: Context) {
                 }
             }
         } catch (_: Exception) {
-            // Se manejará abajo limpiando el archivo incompleto
+            if (!cancelled.get() && !deadMicDetected && captureErrorReason == null) {
+                captureErrorReason = "Error al grabar audio"
+            }
         } finally {
+            running.set(false)
             try { record.stop() } catch (_: Exception) {}
             try { record.release() } catch (_: Exception) {}
             try { pcmStream?.flush(); pcmStream?.close() } catch (_: Exception) {}
@@ -345,13 +369,15 @@ class StreamingAudioRecorder(private val context: Context) {
             try { codec?.release() } catch (_: Exception) {}
             try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
             try { muxer?.release() } catch (_: Exception) {}
+            releaseAudioFocusAndBluetooth()
 
             val duration = totalSamples.toDouble() / SAMPLE_RATE
             val isCancelled = cancelled.get()
+            val hasError = captureErrorReason != null
             val tooShort = duration < MIN_DURATION_SEC
-            val validAac = pcmOutFile == null && !isCancelled && !deadMicDetected && !tooShort &&
+            val validAac = pcmOutFile == null && !isCancelled && !deadMicDetected && !hasError && !tooShort &&
                 muxerStarted && targetFile.exists() && targetFile.length() > 256
-            val validPcm = pcmOutFile != null && !isCancelled && !deadMicDetected && !tooShort &&
+            val validPcm = pcmOutFile != null && !isCancelled && !deadMicDetected && !hasError && !tooShort &&
                 pcmOutFile.exists() && pcmOutFile.length() > 640
 
             if (!validAac) targetFile.delete()
@@ -365,6 +391,14 @@ class StreamingAudioRecorder(private val context: Context) {
                 tooShort = tooShort,
                 cancelled = isCancelled,
             )
+        }
+
+        // Notificar al servicio después de cerrar archivos y liberar hardware/foco
+        when {
+            cancelled.get() -> Unit
+            deadMicDetected -> onDeadMic?.invoke()
+            maxDurationHit -> onMaxDurationReached?.invoke()
+            captureErrorReason != null -> onCaptureError?.invoke(captureErrorReason)
         }
     }
 
@@ -398,62 +432,70 @@ class StreamingAudioRecorder(private val context: Context) {
 
     @Suppress("DEPRECATION")
     private fun acquireAudioFocusAndBluetooth() {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-            .setAudioAttributes(attrs)
-            .setAcceptsDelayedFocusGain(false)
-            .build()
-        focusRequest = req
-        try {
-            am.requestAudioFocus(req)
-        } catch (_: Exception) {}
-
-        // Rutear micrófono Bluetooth si hay auriculares conectados
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val btDevice = am.availableCommunicationDevices.firstOrNull { dev ->
-                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                }
-                if (btDevice != null && am.setCommunicationDevice(btDevice)) {
-                    usedCommDevice = true
-                }
-            } else if (am.isBluetoothScoAvailableOffCall) {
-                val hasBt = am.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                }
-                if (hasBt) {
-                    am.startBluetoothSco()
-                    am.isBluetoothScoOn = true
-                    usedBtSco = true
-                }
+        synchronized(focusLock) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            focusRequest?.let { prev ->
+                try { am.abandonAudioFocusRequest(prev) } catch (_: Exception) {}
+                focusRequest = null
             }
-        } catch (_: Exception) {}
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .build()
+            focusRequest = req
+            try {
+                am.requestAudioFocus(req)
+            } catch (_: Exception) {}
+
+            // Rutear micrófono Bluetooth si hay auriculares conectados
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val btDevice = am.availableCommunicationDevices.firstOrNull { dev ->
+                        dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    }
+                    if (btDevice != null && am.setCommunicationDevice(btDevice)) {
+                        usedCommDevice = true
+                    }
+                } else if (am.isBluetoothScoAvailableOffCall) {
+                    val hasBt = am.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    }
+                    if (hasBt) {
+                        am.startBluetoothSco()
+                        am.isBluetoothScoOn = true
+                        usedBtSco = true
+                    }
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     @Suppress("DEPRECATION")
     private fun releaseAudioFocusAndBluetooth() {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        try {
-            if (usedCommDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                am.clearCommunicationDevice()
-                usedCommDevice = false
-            }
-            if (usedBtSco) {
-                am.isBluetoothScoOn = false
-                am.stopBluetoothSco()
-                usedBtSco = false
-            }
-        } catch (_: Exception) {}
-        focusRequest?.let { req ->
+        synchronized(focusLock) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             try {
-                am.abandonAudioFocusRequest(req)
+                if (usedCommDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                    usedCommDevice = false
+                }
+                if (usedBtSco) {
+                    am.isBluetoothScoOn = false
+                    am.stopBluetoothSco()
+                    usedBtSco = false
+                }
             } catch (_: Exception) {}
+            focusRequest?.let { req ->
+                try {
+                    am.abandonAudioFocusRequest(req)
+                } catch (_: Exception) {}
+            }
+            focusRequest = null
         }
-        focusRequest = null
     }
 }

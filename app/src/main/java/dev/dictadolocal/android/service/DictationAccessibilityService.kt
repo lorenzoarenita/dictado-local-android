@@ -106,6 +106,8 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
         recorder = StreamingAudioRecorder(applicationContext)
         config = AppConfig.load(applicationContext)
         historyStore.prune(config.retentionDays)
+        // Limpiar audios temporales huérfanos de sesiones interrumpidas por muerte de proceso
+        File(cacheDir, "audio").listFiles()?.forEach { it.delete() }
 
         val filter = IntentFilter().apply {
             addAction(AppConfig.ACTION_CONFIG_CHANGED)
@@ -535,9 +537,26 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
                 onMaxDurationReached = { mainHandler.post { onStopRecording() } },
                 onDeadMic = {
                     mainHandler.post {
+                        if (!recorder.isRecording()) return@post
                         recorder.stop(cancel = true)
+                        recordingFile?.delete()
+                        recordingPcmFile?.delete()
+                        recordingFile = null
+                        recordingPcmFile = null
                         maybeStopForeground()
                         showNotice(CanvasOverlayView.NoticeKind.MICROPHONE, "Revisa el micrófono", 5000L)
+                    }
+                },
+                onCaptureError = { reason ->
+                    mainHandler.post {
+                        if (!recorder.isRecording()) return@post
+                        recorder.stop(cancel = true)
+                        recordingFile?.delete()
+                        recordingPcmFile?.delete()
+                        recordingFile = null
+                        recordingPcmFile = null
+                        maybeStopForeground()
+                        showNotice(CanvasOverlayView.NoticeKind.MICROPHONE, reason, 5000L)
                     }
                 }
             )
@@ -545,7 +564,14 @@ class DictationAccessibilityService : AccessibilityService(), CanvasOverlayView.
             overlayView?.setRecording(recorder.levels) { recorder.levelsWritePos }
             updateOverlayPosition()
         } catch (_: Exception) {
-            MicForegroundService.stop(applicationContext)
+            if (recorder.isRecording()) {
+                recorder.stop(cancel = true)
+            }
+            recordingFile?.delete()
+            recordingPcmFile?.delete()
+            recordingFile = null
+            recordingPcmFile = null
+            maybeStopForeground()
             showNotice(CanvasOverlayView.NoticeKind.MICROPHONE, "Error al abrir micrófono", 4500L)
         }
     }
