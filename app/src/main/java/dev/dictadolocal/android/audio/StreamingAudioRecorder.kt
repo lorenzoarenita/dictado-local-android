@@ -84,6 +84,17 @@ class StreamingAudioRecorder(private val context: Context) {
         onCaptureError: ((String) -> Unit)? = null,
     ) {
         if (!sessionActive.compareAndSet(false, true)) return
+        val prevThread = workerThread
+        if (prevThread != null && prevThread.isAlive) {
+            try { prevThread.join(500) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            if (prevThread.isAlive) {
+                sessionActive.set(false)
+                throw IllegalStateException("El grabador anterior sigue cerrándose")
+            }
+            workerThread = null
+        }
         running.set(true)
         cancelled.set(false)
         finalOutcome = null
@@ -134,12 +145,25 @@ class StreamingAudioRecorder(private val context: Context) {
     fun stop(cancel: Boolean = false): RecordingOutcome {
         cancelled.set(cancel)
         running.set(false)
-        try {
-            workerThread?.join(2500)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+        val thread = workerThread
+        if (thread != null) {
+            try {
+                thread.join(2500)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            if (thread.isAlive) {
+                thread.interrupt()
+                try {
+                    thread.join(400)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            if (!thread.isAlive) {
+                workerThread = null
+            }
         }
-        workerThread = null
         releaseAudioFocusAndBluetooth()
         sessionActive.set(false)
         return finalOutcome ?: RecordingOutcome(
@@ -207,11 +231,13 @@ class StreamingAudioRecorder(private val context: Context) {
             fun drainEncoder(endOfStream: Boolean) {
                 val enc = codec ?: return
                 val mux = muxer ?: return
+                val eosDeadlineNs = if (endOfStream) System.nanoTime() + 1_500_000_000L else 0L
                 while (true) {
+                    if (Thread.currentThread().isInterrupted) return
                     val outIdx = enc.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
                     when {
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            if (!endOfStream) return
+                            if (!endOfStream || cancelled.get() || System.nanoTime() >= eosDeadlineNs) return
                         }
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
@@ -247,7 +273,11 @@ class StreamingAudioRecorder(private val context: Context) {
                 }
                 val enc = codec ?: return
                 var offset = 0
+                val feedDeadlineNs = System.nanoTime() + 1_000_000_000L
                 while (offset < length) {
+                    if (cancelled.get() || Thread.currentThread().isInterrupted || System.nanoTime() >= feedDeadlineNs) {
+                        return
+                    }
                     val inIdx = enc.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
                         val inBuf = enc.getInputBuffer(inIdx) ?: break
@@ -337,15 +367,28 @@ class StreamingAudioRecorder(private val context: Context) {
                         feedPcm(prev, prev.size)
                     }
                 }
-                // Enviar EOS al encoder
+                // Enviar EOS al encoder con plazo acotado, drenando salidas para liberar buffers de entrada
                 val enc = codec
                 if (enc != null) {
-                    val inIdx = enc.dequeueInputBuffer(50_000L)
-                    if (inIdx >= 0) {
-                        val ptsUs = (encodedSamples * 1_000_000L) / SAMPLE_RATE
-                        enc.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    var eosQueued = false
+                    val eosQueueDeadlineNs = System.nanoTime() + 500_000_000L
+                    while (!eosQueued && !cancelled.get() && !Thread.currentThread().isInterrupted &&
+                        System.nanoTime() < eosQueueDeadlineNs
+                    ) {
+                        val inIdx = enc.dequeueInputBuffer(20_000L)
+                        if (inIdx >= 0) {
+                            val ptsUs = (encodedSamples * 1_000_000L) / SAMPLE_RATE
+                            enc.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            eosQueued = true
+                        } else {
+                            drainEncoder(false)
+                        }
                     }
-                    drainEncoder(true)
+                    if (eosQueued) {
+                        drainEncoder(true)
+                    } else {
+                        drainEncoder(false)
+                    }
                 }
             }
         } catch (_: Exception) {
